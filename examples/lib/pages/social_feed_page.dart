@@ -2,7 +2,7 @@ import 'dart:math';
 
 import 'package:flutter/material.dart';
 import 'package:google_fonts/google_fonts.dart';
-import 'package:phorm/phorm.dart' hide Column;
+import 'package:phorm_sqlite/phorm_sqlite.dart' hide Column;
 import 'package:phorm_example/models/post.dart';
 import 'package:phorm_example/models/user.dart';
 import 'package:uuid/uuid.dart';
@@ -43,7 +43,7 @@ class _SocialFeedPageState extends State<SocialFeedPage> {
       _statusMessage = null;
     });
 
-    final uuid = const Uuid();
+    const uuid = Uuid();
     final userId = uuid.v4();
 
     final firstNames = [
@@ -202,7 +202,7 @@ class _SocialFeedPageState extends State<SocialFeedPage> {
             child: Align(
               alignment: Alignment.topRight,
               child: Icon(Icons.dynamic_feed,
-                  size: 64, color: Colors.white.withOpacity(0.15)),
+                  size: 64, color: Colors.white.withValues(alpha: 0.15)),
             ),
           ),
         ),
@@ -217,7 +217,8 @@ class _SocialFeedPageState extends State<SocialFeedPage> {
       decoration: BoxDecoration(
         color: const Color(0xFF1A1A2E),
         borderRadius: BorderRadius.circular(16),
-        border: Border.all(color: const Color(0xFF11998E).withOpacity(0.3)),
+        border:
+            Border.all(color: const Color(0xFF11998E).withValues(alpha: 0.3)),
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
@@ -226,7 +227,7 @@ class _SocialFeedPageState extends State<SocialFeedPage> {
             Container(
               padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
               decoration: BoxDecoration(
-                color: const Color(0xFF11998E).withOpacity(0.15),
+                color: const Color(0xFF11998E).withValues(alpha: 0.15),
                 borderRadius: BorderRadius.circular(6),
               ),
               child: Text('ATOMIC TRANSACTION',
@@ -271,9 +272,9 @@ class _SocialFeedPageState extends State<SocialFeedPage> {
     return Container(
       padding: const EdgeInsets.all(12),
       decoration: BoxDecoration(
-        color: color.withOpacity(0.08),
+        color: color.withValues(alpha: 0.08),
         borderRadius: BorderRadius.circular(10),
-        border: Border.all(color: color.withOpacity(0.4)),
+        border: Border.all(color: color.withValues(alpha: 0.4)),
       ),
       child: Text(_statusMessage!,
           style: GoogleFonts.inter(fontSize: 12, color: color, height: 1.4)),
@@ -292,7 +293,7 @@ class _SocialFeedPageState extends State<SocialFeedPage> {
         Container(
           padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
           decoration: BoxDecoration(
-            color: const Color(0xFF11998E).withOpacity(0.2),
+            color: const Color(0xFF11998E).withValues(alpha: 0.2),
             borderRadius: BorderRadius.circular(20),
           ),
           child: Text('${_posts.length}',
@@ -316,7 +317,7 @@ class _SocialFeedPageState extends State<SocialFeedPage> {
         child: Column(
           children: [
             Icon(Icons.feed_outlined,
-                size: 48, color: Colors.white.withOpacity(0.2)),
+                size: 48, color: Colors.white.withValues(alpha: 0.2)),
             const SizedBox(height: 12),
             Text('No posts yet.',
                 style: GoogleFonts.inter(color: Colors.white38, fontSize: 14)),
@@ -337,7 +338,7 @@ class _SocialFeedPageState extends State<SocialFeedPage> {
       decoration: BoxDecoration(
         color: const Color(0xFF1A1A2E),
         borderRadius: BorderRadius.circular(16),
-        border: Border.all(color: Colors.white.withOpacity(0.06)),
+        border: Border.all(color: Colors.white.withValues(alpha: 0.06)),
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
@@ -346,7 +347,8 @@ class _SocialFeedPageState extends State<SocialFeedPage> {
             Row(children: [
               CircleAvatar(
                 radius: 16,
-                backgroundColor: const Color(0xFF11998E).withOpacity(0.25),
+                backgroundColor:
+                    const Color(0xFF11998E).withValues(alpha: 0.25),
                 child: Text(
                   '${author.firstName[0]}${author.lastName[0]}',
                   style: GoogleFonts.inter(
@@ -409,7 +411,7 @@ class _SocialFeedPageState extends State<SocialFeedPage> {
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
       decoration: BoxDecoration(
-          color: color.withOpacity(0.1),
+          color: color.withValues(alpha: 0.1),
           borderRadius: BorderRadius.circular(6)),
       child: Text(text,
           style: GoogleFonts.jetBrainsMono(fontSize: 10, color: color)),

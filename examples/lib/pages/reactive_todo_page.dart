@@ -2,7 +2,7 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 import 'package:google_fonts/google_fonts.dart';
-import 'package:phorm/phorm.dart' hide Column;
+import 'package:phorm_sqlite/phorm_sqlite.dart' hide Column;
 import 'package:phorm_example/db.dart';
 import 'package:phorm_example/models/todo.dart';
 import 'package:uuid/uuid.dart';
@@ -214,7 +214,7 @@ class _ReactiveTodoPageState extends State<ReactiveTodoPage>
             child: Align(
               alignment: Alignment.topRight,
               child: Icon(Icons.checklist,
-                  size: 64, color: Colors.white.withOpacity(0.15)),
+                  size: 64, color: Colors.white.withValues(alpha: 0.15)),
             ),
           ),
         ),
@@ -244,11 +244,12 @@ class _ReactiveTodoPageState extends State<ReactiveTodoPage>
               padding: const EdgeInsets.symmetric(horizontal: 16),
               decoration: BoxDecoration(
                 color: selected
-                    ? color.withOpacity(0.25)
+                    ? color.withValues(alpha: 0.25)
                     : const Color(0xFF1A1A2E),
                 borderRadius: BorderRadius.circular(20),
                 border: Border.all(
-                    color: selected ? color : Colors.white.withOpacity(0.1),
+                    color:
+                        selected ? color : Colors.white.withValues(alpha: 0.1),
                     width: selected ? 2 : 1),
               ),
               child: Center(
@@ -283,7 +284,7 @@ class _ReactiveTodoPageState extends State<ReactiveTodoPage>
       child: TabBar(
         controller: _tabController,
         indicator: BoxDecoration(
-            color: const Color(0xFF6C63FF).withOpacity(0.3),
+            color: const Color(0xFF6C63FF).withValues(alpha: 0.3),
             borderRadius: BorderRadius.circular(10)),
         indicatorSize: TabBarIndicatorSize.tab,
         labelStyle:
@@ -335,7 +336,7 @@ class _ReactiveTodoPageState extends State<ReactiveTodoPage>
         padding: const EdgeInsets.only(right: 20),
         margin: const EdgeInsets.only(bottom: 8),
         decoration: BoxDecoration(
-          color: const Color(0xFFFF6B6B).withOpacity(0.15),
+          color: const Color(0xFFFF6B6B).withValues(alpha: 0.15),
           borderRadius: BorderRadius.circular(14),
         ),
         child: const Icon(Icons.delete_outline, color: Color(0xFFFF6B6B)),
@@ -346,7 +347,7 @@ class _ReactiveTodoPageState extends State<ReactiveTodoPage>
         decoration: BoxDecoration(
           color: const Color(0xFF1A1A2E),
           borderRadius: BorderRadius.circular(14),
-          border: Border.all(color: Colors.white.withOpacity(0.06)),
+          border: Border.all(color: Colors.white.withValues(alpha: 0.06)),
         ),
         child: ListTile(
           contentPadding:
@@ -360,7 +361,7 @@ class _ReactiveTodoPageState extends State<ReactiveTodoPage>
               decoration: BoxDecoration(
                 shape: BoxShape.circle,
                 color: task.isCompleted
-                    ? const Color(0xFF00C896).withOpacity(0.2)
+                    ? const Color(0xFF00C896).withValues(alpha: 0.2)
                     : Colors.transparent,
                 border: Border.all(
                     color: task.isCompleted
@@ -416,10 +417,10 @@ class _ReactiveTodoPageState extends State<ReactiveTodoPage>
             Container(
               padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
               decoration: BoxDecoration(
-                color: const Color(0xFFFC5C7D).withOpacity(0.1),
+                color: const Color(0xFFFC5C7D).withValues(alpha: 0.1),
                 borderRadius: BorderRadius.circular(6),
-                border:
-                    Border.all(color: const Color(0xFFFC5C7D).withOpacity(0.3)),
+                border: Border.all(
+                    color: const Color(0xFFFC5C7D).withValues(alpha: 0.3)),
               ),
               child: Text('PARANOID MODE',
                   style: GoogleFonts.jetBrainsMono(
@@ -451,7 +452,8 @@ class _ReactiveTodoPageState extends State<ReactiveTodoPage>
       decoration: BoxDecoration(
         color: const Color(0xFF1A1A2E),
         borderRadius: BorderRadius.circular(14),
-        border: Border.all(color: const Color(0xFFFC5C7D).withOpacity(0.15)),
+        border:
+            Border.all(color: const Color(0xFFFC5C7D).withValues(alpha: 0.15)),
       ),
       child: Row(children: [
         const Icon(Icons.restore_from_trash_outlined,
@@ -498,10 +500,10 @@ class _ReactiveTodoPageState extends State<ReactiveTodoPage>
       decoration: BoxDecoration(
         color: const Color(0xFF1A1A2E),
         borderRadius: BorderRadius.circular(16),
-        border: Border.all(color: Colors.white.withOpacity(0.07)),
+        border: Border.all(color: Colors.white.withValues(alpha: 0.07)),
         boxShadow: [
           BoxShadow(
-              color: Colors.black.withOpacity(0.3),
+              color: Colors.black.withValues(alpha: 0.3),
               blurRadius: 20,
               offset: const Offset(0, 8))
         ],
@@ -556,7 +558,7 @@ class _ReactiveTodoPageState extends State<ReactiveTodoPage>
         child: Column(
           mainAxisAlignment: MainAxisAlignment.center,
           children: [
-            Icon(icon, size: 52, color: Colors.white.withOpacity(0.15)),
+            Icon(icon, size: 52, color: Colors.white.withValues(alpha: 0.15)),
             const SizedBox(height: 16),
             Text(title,
                 style: GoogleFonts.inter(
