@@ -1,5 +1,18 @@
 # Changelog
 
+## [1.11.0]
+
+- `upsert` and `upsertBatch` no longer delete related rows through
+  `ON DELETE CASCADE` — see `phorm` 1.12.0, now the minimum version.
+- **Fix batches inside a transaction.** `insertBatch(..., executor: txn)` and
+  the other batch operations threw "cannot start a transaction within a
+  transaction". They now run in a savepoint: the batch commits with the
+  transaction, and a failed batch undoes only its own writes.
+- **Fix the error of a failed batch or transaction** being replaced by
+  "cannot rollback - no transaction is active".
+- A batch of identical parameterised `rawInsert` statements is sent to the
+  database isolate in one message and prepared once.
+
 ## [1.10.3]
 
 - `DB.logAction` forwards every `QueryEvent` to `PhormInstrumentation`

@@ -111,6 +111,8 @@ class _RecordingExecutor implements DatabaseExecutor {
   @override
   Future<void> execute(String sql, [List<Object?>? arguments]) async {
     calls.add('execute');
+    lastSql = sql;
+    lastArgs = arguments;
   }
 
   @override
@@ -344,10 +346,27 @@ void main() {
       expect(exec.lastWhereArgs, [7]);
     });
 
-    test('upsert inserts with replace conflict algorithm', () async {
+    test('upsert updates in place and never replaces the row', () async {
       final core = makeCore();
       await core.upsert(_User(id: 1, name: 'X'));
-      expect(exec.lastConflict, ConflictAlgorithm.replace);
+      expect(exec.calls, ['execute']);
+      expect(exec.lastSql, contains('ON CONFLICT (id) DO UPDATE SET'));
+      expect(exec.lastSql, contains('name = excluded.name'));
+      expect(exec.lastSql, isNot(contains('id = excluded.id')));
+      expect(exec.lastSql, isNot(contains('REPLACE')));
+    });
+
+    test('upsert keeps created_at unless the item carries one', () async {
+      final core = makeCore();
+      await core.upsert(_User(id: 1, name: 'X'));
+      expect(exec.lastSql, isNot(contains('created_at = excluded')));
+      await core.upsert(_User(id: 1, createdAt: '2020-01-01T00:00:00.000Z'));
+      expect(exec.lastSql, contains('created_at = excluded.created_at'));
+    });
+
+    test('upsert restores a soft-deleted record', () async {
+      await makeCore(paranoid: true).upsert(_User(id: 1, name: 'X'));
+      expect(exec.lastSql, contains('deleted_at = NULL'));
     });
   });
 
@@ -408,6 +427,7 @@ void main() {
       final core = makeCore();
       expect(await core.updateBatch([_User(id: 1)]), 1);
       expect(await core.upsertBatch([_User(id: 1), _User(id: 2)]), 2);
+      expect(exec.lastBatch!.ops, ['rawInsert', 'rawInsert']);
     });
 
     test('deleteBatch hard-deletes on non-paranoid tables', () async {

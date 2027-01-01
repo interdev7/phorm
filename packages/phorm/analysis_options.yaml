@@ -11,3 +11,5 @@ analyzer:
     one_member_abstracts: ignore
     prefer_single_quotes: ignore
     sort_constructors_first: ignore
+  exclude:
+    - build/**

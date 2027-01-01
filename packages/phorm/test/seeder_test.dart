@@ -19,8 +19,7 @@ class _FakeDb implements PhormDatabase {
     String label,
     List<Object?>? arguments,
     Future<T> Function() action,
-  ) =>
-      action();
+  ) => action();
   @override
   Future<DatabaseExecutor> get executor => throw UnimplementedError();
   @override

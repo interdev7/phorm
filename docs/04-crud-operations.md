@@ -73,8 +73,8 @@ await userService.upsert(user);
 
 ```
 
-> [!CAUTION]
-> `upsert` uses SQLite's `INSERT OR REPLACE` which **deletes and re-inserts** the row if there's a conflict. This resets the `rowid` and may affect foreign key constraints. For partial updates, prefer `update`.
+> [!NOTE]
+> `upsert` looks at the primary key only. An existing row is updated **in place** (`INSERT … ON CONFLICT DO UPDATE`), so its related rows are untouched, and `created_at` and columns missing from `toJson()` keep their values. A conflict on any other unique column throws.
 
 ---
 
@@ -189,7 +189,7 @@ final maxPrice = await Products.max(Products.price);
 
 ## Batch Operations
 
-All batch operations run in a single SQLite transaction, making them significantly faster than individual calls.
+Every batch is all or nothing and runs in a single SQLite transaction, making them significantly faster than individual calls.
 
 ```dart
 // Pluralized Service
@@ -203,7 +203,16 @@ await Users.restoreBatch(['id1', 'id2']);
 ```
 
 > [!NOTE]
-> Batch operations call `batch.commit(noResult: true)` for best performance. The individual row IDs are not returned.
+> Batch operations call `batch.commit(noResult: true)` for best performance. They return the number of items, not the individual row IDs.
+
+Inside a transaction, pass `txn` as the `executor`. The batch then commits or rolls back with that transaction. If the batch itself fails, only its own writes are undone, so you can catch the error and carry on:
+
+```dart
+await db.transaction((txn) async {
+  await Users.insert(user, executor: txn);
+  await Posts.insertBatch(posts, executor: txn);
+});
+```
 
 ---
 

@@ -114,7 +114,7 @@ final result = await userService.readAll(
 
 ### 2. `upsert` with soft-deleted records
 
-`upsert` uses `INSERT OR REPLACE`. If the ID already exists (even with `deleted_at` set), the entire row is **replaced** — including `deleted_at`, which will be set by `_withTimestamps` as `null`. This effectively restores a soft-deleted record silently.
+If the ID already exists, `upsert` updates that row and clears `deleted_at` (unless `toJson()` sets it), so a soft-deleted record is restored silently.
 
 ### 3. Relationship queries and soft-deleted related records
 

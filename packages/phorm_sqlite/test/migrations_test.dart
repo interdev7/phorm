@@ -200,16 +200,12 @@ void main() {
 
     test('addColumn generates correct SQL', () async {
       // Uses custom table name 'test' — keep manual construction
-      final table =
-          Table<MigrationUser>(
-                type: MigrationUser,
-                name: 'test',
-                schema: 'CREATE TABLE test (id TEXT)',
-                fromJson: MigrationUser.fromJson,
-              )
-              .migrate()
-              .addColumn(name: 'email', type: 'TEXT', version: 1)
-              .build();
+      final table = Table<MigrationUser>(
+        type: MigrationUser,
+        name: 'test',
+        schema: 'CREATE TABLE test (id TEXT)',
+        fromJson: MigrationUser.fromJson,
+      ).migrate().addColumn(name: 'email', type: 'TEXT', version: 1).build();
 
       db = DB(databaseName: ':memory:', version: 1, tables: [table]);
 

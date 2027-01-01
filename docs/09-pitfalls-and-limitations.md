@@ -112,21 +112,17 @@ While `SortBuilder` supports dot notation, the query will fail at runtime if the
 
 ## CRUD Operations
 
-### `upsert` deletes and re-inserts rows
+### `upsert` matches on the primary key only
 
-SQLite's `INSERT OR REPLACE` deletes the existing row and inserts a new one when there's a conflict. This means:
+An existing row is updated in place, and nothing is ever deleted. If the item has a new primary key but repeats another row's value in a `UNIQUE` column, `upsert` throws instead of removing that row. Look the row up by that column first if you mean to update it.
 
-- The internal `rowid` changes.
-- `ON DELETE CASCADE` foreign key constraints may trigger.
-- Any columns not present in `toJson()` are lost.
-
-Use `update` for partial updates.
+Before `phorm` 1.12.0 `upsert` and `upsertBatch` used `INSERT OR REPLACE`: the old row was deleted first, and with `ON DELETE CASCADE` its related rows went with it.
 
 ---
 
 ### `insertBatch` vs `upsertBatch` on conflicts
 
-`insertBatch` performs plain `INSERT`s — a duplicate primary key aborts the batch transaction with a constraint error. Use `upsertBatch` when you want existing rows silently replaced (`ConflictAlgorithm.replace`); note the replace caveats from the `upsert` section above.
+`insertBatch` performs plain `INSERT`s — a duplicate primary key aborts the batch transaction with a constraint error. Use `upsertBatch` when existing rows should be updated.
 
 ---
 

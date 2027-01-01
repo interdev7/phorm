@@ -1,6 +1,9 @@
 // Common types and utilities shared between IO and Web implementations.
-// This file must NOT import dart:isolate or sqlite3 directly.
+// This file must NOT import dart:isolate or a platform library of sqlite3;
+// `common.dart` is the part of it that works everywhere.
 import 'dart:async';
+
+import 'package:sqlite3/common.dart' show CommonDatabase;
 
 import 'sql_function.dart';
 
@@ -54,7 +57,10 @@ class DeleteCommand extends DatabaseCommand {
 
 class BatchCommand extends DatabaseCommand {
   final List<BatchOperation> operations;
-  const BatchCommand(this.operations);
+
+  /// Whether the batch is part of a transaction that is already open.
+  final bool nested;
+  const BatchCommand(this.operations, {this.nested = false});
 }
 
 class TransactionCommand extends DatabaseCommand {
@@ -94,6 +100,14 @@ class BatchInsertMany extends BatchOperation {
   const BatchInsertMany(this.table, this.columns, this.rows, this.replace);
 }
 
+/// One parameterised statement run once per argument row, e.g. a batch of
+/// upserts: the SQL crosses the isolate boundary and is prepared only once.
+class BatchRawMany extends BatchOperation {
+  final String sql;
+  final List<List<Object?>> rows;
+  const BatchRawMany(this.sql, this.rows);
+}
+
 class BatchUpdate extends BatchOperation {
   final String table;
   final Map<String, Object?> values;
@@ -112,6 +126,38 @@ class BatchDelete extends BatchOperation {
 // ---------------------------------------------------------------------------
 // Shared helper functions
 // ---------------------------------------------------------------------------
+
+/// Runs [body] so that it takes effect as a whole or not at all: in a
+/// transaction of its own or, when [nested], in a savepoint of the open one,
+/// which stays usable if [body] fails.
+void runAtomically(
+  CommonDatabase db,
+  void Function() body, {
+  required bool nested,
+}) {
+  db.execute(nested ? 'SAVEPOINT $batchSavepoint' : 'BEGIN');
+  try {
+    body();
+    db.execute(nested ? 'RELEASE $batchSavepoint' : 'COMMIT');
+  } catch (_) {
+    // Some errors (a full disk, ON CONFLICT ROLLBACK) make SQLite undo the
+    // whole transaction by itself. Undoing it again would fail and hide the
+    // error that matters.
+    if (!db.autocommit) {
+      if (nested) {
+        db
+          ..execute('ROLLBACK TO $batchSavepoint')
+          ..execute('RELEASE $batchSavepoint');
+      } else {
+        db.execute('ROLLBACK');
+      }
+    }
+    rethrow;
+  }
+}
+
+/// Name of the savepoint a batch runs in when a transaction is already open.
+const batchSavepoint = 'phorm_batch';
 
 Object? normalizeArg(Object? arg) {
   if (arg == null) return null;
@@ -183,8 +229,14 @@ abstract interface class DatabaseIsolate {
   /// Executes a list of commands inside a transaction
   Future<T> transaction<T>(List<DatabaseCommand> commands);
 
-  /// Sends a batch of operations and returns the affected row count
-  Future<int> sendBatchCommand(List<BatchOperation> operations);
+  /// Sends a batch of operations and returns how many there were.
+  ///
+  /// The batch is all or nothing. It runs in a transaction of its own or,
+  /// when [nested], in a savepoint of the one already open.
+  Future<int> sendBatchCommand(
+    List<BatchOperation> operations, {
+    bool nested = false,
+  });
 
   /// Gets the SQLite user_version pragma
   Future<int> getVersion();

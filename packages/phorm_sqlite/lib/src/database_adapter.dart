@@ -138,7 +138,7 @@ class Database implements DatabaseExecutor, ColumnarQueryExecutor {
       );
 
   @override
-  Batch batch() => SqliteBatch._(this);
+  Batch batch() => SqliteBatch._(this, nested: false);
 
   /// Current transaction nesting depth: 0 = no active transaction.
   int _transactionDepth = 0;
@@ -162,15 +162,27 @@ class Database implements DatabaseExecutor, ColumnarQueryExecutor {
       await execute(depth == 0 ? 'COMMIT' : 'RELEASE SAVEPOINT $savepoint');
       return result;
     } catch (e) {
-      if (depth == 0) {
+      await _undo(savepoint: depth == 0 ? null : savepoint);
+      rethrow;
+    } finally {
+      _transactionDepth--;
+    }
+  }
+
+  /// Rolls back to [savepoint], or the whole transaction without one.
+  Future<void> _undo({String? savepoint}) async {
+    try {
+      if (savepoint == null) {
         await execute('ROLLBACK');
       } else {
         await execute('ROLLBACK TO SAVEPOINT $savepoint');
         await execute('RELEASE SAVEPOINT $savepoint');
       }
-      rethrow;
-    } finally {
-      _transactionDepth--;
+    } catch (_) {
+      // Some errors (a full disk, ON CONFLICT ROLLBACK) make SQLite undo the
+      // whole transaction by itself, and there is nothing left to roll back.
+      // The caller is about to get the error that caused it; this one would
+      // only hide it.
     }
   }
 
@@ -276,7 +288,7 @@ class Transaction implements DatabaseExecutor, ColumnarQueryExecutor {
       _db.delete(table, where: where, whereArgs: whereArgs);
 
   @override
-  Batch batch() => _db.batch();
+  Batch batch() => SqliteBatch._(_db, nested: true);
 }
 
 /// SQLite Batch implementation of the Batch interface from `phorm`.
@@ -284,7 +296,12 @@ class SqliteBatch implements Batch {
   final Database _db;
   final _operations = <_BatchOp>[];
 
-  SqliteBatch._(this._db);
+  /// Whether the batch belongs to an open transaction. SQLite has no
+  /// transactions inside transactions, so it then runs in a savepoint: a
+  /// failed batch undoes only its own writes.
+  final bool _nested;
+
+  SqliteBatch._(this._db, {required bool nested}) : _nested = nested;
 
   @override
   void insert(
@@ -321,7 +338,7 @@ class SqliteBatch implements Batch {
 
   @override
   void rawInsert(String sql, [List<Object?>? arguments]) {
-    _operations.add(_BatchOp.execute(sql, arguments));
+    _operations.add(_BatchOp.rawInsert(sql, arguments));
   }
 
   @override
@@ -337,46 +354,41 @@ class SqliteBatch implements Batch {
   @override
   Future<List<Object?>> commit({bool? noResult, bool? continueOnError}) async {
     // Fast path: a batch of plain insert/update/delete operations is sent to
-    // the database isolate as a single message and executed there inside one
-    // transaction — instead of one isolate round-trip per operation, which
+    // the database isolate as a single message and executed there as one
+    // unit — instead of one isolate round-trip per operation, which
     // dominates the cost of large batches. Only taken when per-operation
-    // results are not requested and no outer transaction is active.
-    if ((noResult ?? false) &&
-        !(continueOnError ?? false) &&
-        _db._transactionDepth == 0) {
+    // results are not requested.
+    if ((noResult ?? false) && !(continueOnError ?? false)) {
       final ops = _toIsolateOperations();
       if (ops != null) {
-        await _db._isolate.sendBatchCommand(ops);
+        await _db._isolate.sendBatchCommand(ops, nested: _nested);
         return [];
       }
     }
 
-    await _db.execute('BEGIN');
+    await _db.execute(_nested ? 'SAVEPOINT $batchSavepoint' : 'BEGIN');
     try {
       final results = <Object?>[];
       for (final op in _operations) {
         try {
-          final result = await op.execute(_db);
-          results.add(result);
+          results.add(await op.execute(_db));
         } catch (e) {
-          if (!(continueOnError ?? false)) {
-            await _db.execute('ROLLBACK');
-            rethrow;
-          }
+          if (!(continueOnError ?? false)) rethrow;
           results.add(e);
         }
       }
-      await _db.execute('COMMIT');
+      await _db.execute(_nested ? 'RELEASE $batchSavepoint' : 'COMMIT');
       return (noResult ?? false) ? [] : results;
-    } catch (e) {
-      await _db.execute('ROLLBACK');
+    } catch (_) {
+      await _db._undo(savepoint: _nested ? batchSavepoint : null);
       rethrow;
     }
   }
 
   /// Maps the queued operations to isolate [BatchOperation]s, or returns
   /// `null` when the batch contains something the single-message protocol
-  /// cannot express (raw SQL, or a conflict algorithm other than REPLACE).
+  /// cannot express (raw SQL other than a parameterised `rawInsert`, or a
+  /// conflict algorithm other than REPLACE).
   ///
   /// Consecutive inserts into the same table with the same column set are
   /// coalesced into a columnar [BatchInsertMany]: the column names cross the
@@ -439,6 +451,14 @@ class SqliteBatch implements Batch {
         case 'update' when op.conflictAlgorithm == null:
           flushRun();
           ops.add(BatchUpdate(op.table!, op.values!, op.where, op.whereArgs));
+        case 'rawInsert' when op.arguments?.isNotEmpty ?? false:
+          flushRun();
+          final last = ops.isEmpty ? null : ops.last;
+          if (last is BatchRawMany && last.sql == op.sql) {
+            last.rows.add(op.arguments!);
+          } else {
+            ops.add(BatchRawMany(op.sql!, [op.arguments!]));
+          }
         case 'delete':
           flushRun();
           ops.add(BatchDelete(op.table!, op.where, op.whereArgs));
@@ -493,6 +513,14 @@ class _BatchOp {
       whereArgs = null,
       conflictAlgorithm = null;
 
+  _BatchOp.rawInsert(this.sql, this.arguments)
+    : type = 'rawInsert',
+      table = null,
+      values = null,
+      where = null,
+      whereArgs = null,
+      conflictAlgorithm = null;
+
   Future<Object?> execute(Database db) async {
     switch (type) {
       case 'insert':
@@ -512,6 +540,7 @@ class _BatchOp {
       case 'delete':
         return db.delete(table!, where: where, whereArgs: whereArgs);
       case 'execute':
+      case 'rawInsert':
         await db.execute(sql!, arguments);
         return null;
       // coverage:ignore-start

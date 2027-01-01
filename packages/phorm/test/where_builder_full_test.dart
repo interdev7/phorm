@@ -117,10 +117,7 @@ void main() {
         throwsArgumentError,
       );
       // Non-empty lists are unaffected by strict.
-      expect(
-        WhereBuilder().inList('a', [1], strict: true).build(),
-        'a IN (?)',
-      );
+      expect(WhereBuilder().inList('a', [1], strict: true).build(), 'a IN (?)');
       expect(
         WhereBuilder().notInList('a', [1], strict: true).build(),
         'a NOT IN (?)',

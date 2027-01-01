@@ -1,5 +1,19 @@
 # Changelog
 
+## [1.12.0]
+
+- **Fix data loss in `upsert` and `upsertBatch`.** They ran
+  `INSERT OR REPLACE`, which deletes the existing row first: with
+  `ON DELETE CASCADE` every related row was deleted too. An existing row is
+  now updated in place (`ON CONFLICT (<primary key>) DO UPDATE`).
+- An upsert keeps an automatic `created_at` and the columns missing from
+  `toJson()`. A soft-deleted record is still restored.
+- **Behaviour change:** a conflict on a unique column other than the primary
+  key throws. Before, the row that held the value was silently deleted.
+- **Fix the result of batch operations.** `insertBatch`, `updateBatch`,
+  `upsertBatch`, `deleteBatch` and `restoreBatch` return the number of items;
+  with the SQLite driver they always returned 0.
+
 ## [1.11.0]
 
 - New `PhormInstrumentation` sink for developer tooling (Phorm Studio

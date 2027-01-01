@@ -231,20 +231,16 @@ class WebDatabaseIsolate implements DatabaseIsolate {
   }
 
   @override
-  Future<int> sendBatchCommand(List<BatchOperation> operations) async {
+  Future<int> sendBatchCommand(
+    List<BatchOperation> operations, {
+    bool nested = false,
+  }) async {
     final db = _openDb;
-    // Cascade is not applicable: BEGIN and COMMIT/ROLLBACK span a try/catch block.
-    // ignore: cascade_invocations
-    db.execute('BEGIN');
-    try {
+    runAtomically(db, nested: nested, () {
       for (final op in operations) {
         _handleBatch(db, op);
       }
-      db.execute('COMMIT');
-    } catch (_) {
-      db.execute('ROLLBACK');
-      rethrow;
-    }
+    });
     return operations.length;
   }
 
@@ -323,6 +319,16 @@ void _handleBatch(CommonDatabase db, BatchOperation op) {
       final stmt = db.prepare(
         '$verb INTO $table (${columns.join(', ')}) VALUES ($ph)',
       );
+      try {
+        for (final row in rows) {
+          stmt.execute(normalizeArgs(row)!);
+        }
+      } finally {
+        stmt.close();
+      }
+
+    case BatchRawMany(:final sql, :final rows):
+      final stmt = db.prepare(sql);
       try {
         for (final row in rows) {
           stmt.execute(normalizeArgs(row)!);

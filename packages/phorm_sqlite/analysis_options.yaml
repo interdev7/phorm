@@ -7,6 +7,7 @@ analyzer:
     - "**/*.g.dart"
     - "**/*.sql.g.dart"
     - "**/*.fn.g.dart"
+    - build/**
   errors:
     always_use_package_imports: ignore # relative imports inside lib/src and test
     avoid_positional_boolean_parameters: ignore

@@ -175,8 +175,10 @@ class NativeDatabaseIsolate implements DatabaseIsolate {
       _sendCommand<T>(TransactionCommand(commands));
 
   @override
-  Future<int> sendBatchCommand(List<BatchOperation> operations) =>
-      _sendCommand<int>(BatchCommand(operations));
+  Future<int> sendBatchCommand(
+    List<BatchOperation> operations, {
+    bool nested = false,
+  }) => _sendCommand<int>(BatchCommand(operations, nested: nested));
 
   @override
   Future<int> getVersion() => _sendCommand<int>(const GetVersionCommand());
@@ -401,18 +403,15 @@ Object? _handle(
       }
       return db.updatedRows;
 
-    case BatchCommand(:final operations):
+    case BatchCommand(:final operations, :final nested):
       if (db == null) throw StateError('Database not opened');
       notifier.startBuffering();
-      db.execute('BEGIN');
       try {
-        for (final op in operations) {
-          _handleBatch(db, op);
-        }
-        db.execute('COMMIT');
-      } catch (e) {
-        db.execute('ROLLBACK');
-        rethrow;
+        runAtomically(db, nested: nested, () {
+          for (final op in operations) {
+            _handleBatch(db, op);
+          }
+        });
       } finally {
         notifier.flush();
       }
@@ -474,6 +473,16 @@ void _handleBatch(Database db, BatchOperation op) {
       final stmt = db.prepare(
         '$verb INTO $table (${columns.join(', ')}) VALUES ($ph)',
       );
+      try {
+        for (final row in rows) {
+          stmt.execute(normalizeArgs(row)!);
+        }
+      } finally {
+        stmt.close();
+      }
+
+    case BatchRawMany(:final sql, :final rows):
+      final stmt = db.prepare(sql);
       try {
         for (final row in rows) {
           stmt.execute(normalizeArgs(row)!);

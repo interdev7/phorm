@@ -150,7 +150,7 @@ await appDb.transaction((txn) async {
 | :---------------------- | :--------------------------- | :------------------------ |
 | `insert(item)`          | `Future<int>`                | Row ID                    |
 | `update(item)`          | `Future<int>`                | Affected rows             |
-| `upsert(item)`          | `Future<void>`               | Insert or replace         |
+| `upsert(item)`          | `Future<void>`               | Insert or update in place |
 | `readOne(id)`           | `Future<T?>`                 | By primary key            |
 | `readAll(...)`          | `Future<Result<T>>`          | Paginated list            |
 | `readAllWithCount(...)` | `Future<ResultWithCount<T>>` | List + total count        |

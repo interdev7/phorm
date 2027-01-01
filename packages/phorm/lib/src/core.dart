@@ -182,7 +182,73 @@ class PhormCore<T extends Model> implements IPhormCore<T> {
     return res;
   }
 
-  /// Upserts a single item asynchronously (insert or replace on conflict).
+  /// Builds upserts that update an existing row **in place**.
+  ///
+  /// `INSERT OR REPLACE` deletes the old row first, which fires
+  /// `ON DELETE CASCADE` and takes the related rows with it. This statement
+  /// never deletes anything.
+  ///
+  /// The returned function keeps its last statement: the items of a batch
+  /// nearly always have the same columns, so the SQL is put together once.
+  (String, List<Object?>) Function(T item) _upsertBuilder() {
+    List<String>? lastColumns;
+    bool? lastStamped;
+    var sql = '';
+
+    return (item) {
+      final json = item.toJson();
+      final data = _prepareDataForDb(json, isInsert: true);
+      // A stamp made up for a new row says nothing about an existing one.
+      final stamped = table.timestamps && json['created_at'] == null;
+
+      if (stamped != lastStamped || !_sameKeys(lastColumns, data)) {
+        lastColumns = data.keys.toList();
+        lastStamped = stamped;
+        sql = _upsertSql(lastColumns!, keepCreatedAt: stamped);
+      }
+      return (sql, data.values.toList());
+    };
+  }
+
+  static bool _sameKeys(List<String>? columns, Map<String, dynamic> data) {
+    if (columns == null || columns.length != data.length) return false;
+    var i = 0;
+    for (final key in data.keys) {
+      if (columns[i++] != key) return false;
+    }
+    return true;
+  }
+
+  String _upsertSql(List<String> columns, {required bool keepCreatedAt}) {
+    final dialect = dbManager.dialect;
+    String esc(String name) => dialect.escapeIdentifier(name);
+
+    final placeholders = [
+      for (var i = 1; i <= columns.length; i++) dialect.compilePlaceholder(i),
+    ];
+    final updates = [
+      for (final column in columns)
+        if (column != table.primaryKey &&
+            !(keepCreatedAt && column == 'created_at'))
+          '${esc(column)} = excluded.${esc(column)}',
+      // Upserting a soft-deleted record brings it back.
+      if (table.paranoid && !columns.contains('deleted_at'))
+        '${esc('deleted_at')} = NULL',
+    ];
+    final action =
+        updates.isEmpty ? 'DO NOTHING' : 'DO UPDATE SET ${updates.join(', ')}';
+
+    return 'INSERT INTO ${esc(table.name)} (${columns.map(esc).join(', ')}) '
+        'VALUES (${placeholders.join(', ')}) '
+        'ON CONFLICT (${esc(table.primaryKey)}) $action';
+  }
+
+  /// Inserts [item], or updates the row that already has its primary key.
+  ///
+  /// The existing row is updated in place, so related rows are untouched.
+  /// Columns missing from `toJson()` and an automatic `created_at` keep their
+  /// stored values; a soft-deleted record is restored. A conflict on any other
+  /// unique column throws instead of deleting the row that holds the value.
   ///
   /// **Example:**
   /// ```dart
@@ -190,15 +256,11 @@ class PhormCore<T extends Model> implements IPhormCore<T> {
   /// ```
   Future<void> upsert(T item, {DatabaseExecutor? executor}) async {
     final db = executor ?? await database;
-    final json = _prepareDataForDb(item.toJson(), isInsert: true);
+    final (sql, args) = _upsertBuilder()(item);
     await dbManager.logAction(
       'UPSERT ${table.name}',
-      [json],
-      () => db.insert(
-        table.name,
-        json,
-        conflictAlgorithm: ConflictAlgorithm.replace,
-      ),
+      args,
+      () => db.execute(sql, args),
     );
   }
 
@@ -306,11 +368,9 @@ class PhormCore<T extends Model> implements IPhormCore<T> {
             rel.foreignKey: parentKey,
             rel.relatedKey: childKey,
           };
-          await dbManager.logAction(
-            'INSERT INTO ${rel.pivotTable}',
-            [pivotRow],
-            () => txn.insert(rel.pivotTable, pivotRow),
-          );
+          await dbManager.logAction('INSERT INTO ${rel.pivotTable}', [
+            pivotRow,
+          ], () => txn.insert(rel.pivotTable, pivotRow));
         }
       } else {
         // HasMany / HasOne: stamp the foreign key onto each child.
@@ -320,11 +380,9 @@ class PhormCore<T extends Model> implements IPhormCore<T> {
             isInsert: true,
           );
           json[rel.foreignKey] = parentKey;
-          await dbManager.logAction(
-            'INSERT INTO ${relatedTable.name}',
-            [json],
-            () => txn.insert(relatedTable.name, json),
-          );
+          await dbManager.logAction('INSERT INTO ${relatedTable.name}', [
+            json,
+          ], () => txn.insert(relatedTable.name, json));
         }
       }
     }
@@ -350,11 +408,9 @@ class PhormCore<T extends Model> implements IPhormCore<T> {
   }) async {
     final db = executor ?? await database;
     if (!table.paranoid || force) {
-      final res = await dbManager.logAction(
-        'DELETE FROM ${table.name}',
-        [id],
-        () => db.delete(table.name, where: _pkWhereClause(), whereArgs: [id]),
-      );
+      final res = await dbManager.logAction('DELETE FROM ${table.name}', [
+        id,
+      ], () => db.delete(table.name, where: _pkWhereClause(), whereArgs: [id]));
       return res;
     }
     final res = await dbManager.logAction(
@@ -395,6 +451,10 @@ class PhormCore<T extends Model> implements IPhormCore<T> {
   // -------------------------------------------------------
 
   /// Inserts multiple items in a batch asynchronously.
+  ///
+  /// Like every batch, it is all or nothing and returns the number of items
+  /// it was given. With the `txn` of an open transaction as [executor] it is
+  /// part of that transaction; if it fails, only its own writes are undone.
   Future<int> insertBatch(List<T> items, {DatabaseExecutor? executor}) async {
     if (items.isEmpty) return 0;
     final db = executor ?? await database;
@@ -409,8 +469,8 @@ class PhormCore<T extends Model> implements IPhormCore<T> {
             _prepareDataForDb(item.toJson(), isInsert: true),
           );
         }
-        final results = await batch.commit(noResult: true);
-        return results.length;
+        await batch.commit(noResult: true);
+        return items.length;
       },
     );
     return count;
@@ -433,14 +493,16 @@ class PhormCore<T extends Model> implements IPhormCore<T> {
             whereArgs: [item.toJson()[table.primaryKey]],
           );
         }
-        final results = await batch.commit(noResult: true);
-        return results.length;
+        await batch.commit(noResult: true);
+        return items.length;
       },
     );
     return count;
   }
 
   /// Upserts multiple items in a batch asynchronously.
+  ///
+  /// Each item behaves as in [upsert]; if one fails, none are written.
   Future<int> upsertBatch(List<T> items, {DatabaseExecutor? executor}) async {
     if (items.isEmpty) return 0;
     final db = executor ?? await database;
@@ -449,15 +511,13 @@ class PhormCore<T extends Model> implements IPhormCore<T> {
       [items.length],
       () async {
         final batch = db.batch();
+        final build = _upsertBuilder();
         for (final item in items) {
-          batch.insert(
-            table.name,
-            _prepareDataForDb(item.toJson(), isInsert: true),
-            conflictAlgorithm: ConflictAlgorithm.replace,
-          );
+          final (sql, args) = build(item);
+          batch.rawInsert(sql, args);
         }
-        final results = await batch.commit(noResult: true);
-        return results.length;
+        await batch.commit(noResult: true);
+        return items.length;
       },
     );
     return count;
@@ -492,8 +552,8 @@ class PhormCore<T extends Model> implements IPhormCore<T> {
             );
           }
         }
-        final results = await batch.commit(noResult: true);
-        return results.length;
+        await batch.commit(noResult: true);
+        return ids.length;
       },
     );
     return count;
@@ -522,8 +582,8 @@ class PhormCore<T extends Model> implements IPhormCore<T> {
             whereArgs: [id],
           );
         }
-        final results = await batch.commit(noResult: true);
-        return results.length;
+        await batch.commit(noResult: true);
+        return ids.length;
       },
     );
     return count;
