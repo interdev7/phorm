@@ -327,6 +327,7 @@ class MigrationBuilder<T extends Model> {
       columns: _table.columns,
       timestamps: _table.timestamps,
       autoIncrement: _table.autoIncrement,
+      rowBinder: _table.rowBinder,
     );
   }
 }

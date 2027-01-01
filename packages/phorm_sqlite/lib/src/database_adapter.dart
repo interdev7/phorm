@@ -1,62 +1,56 @@
 import 'dart:async';
+import 'package:meta/meta.dart';
 import 'package:phorm/phorm.dart';
 import 'package:sqlite3/common.dart' show SqliteException;
 import 'database_isolate.dart';
 import 'sql_function.dart';
+import 'transaction_gate.dart';
 
-/// SQLite database implementation of the DatabaseExecutor interface.
-class Database implements DatabaseExecutor, ColumnarQueryExecutor {
-  final DatabaseIsolate _isolate;
-  final String path;
+/// What a [Database] and a [Transaction] have in common: statements that wait
+/// until no transaction they are not part of is open.
+abstract class _SqliteExecutor
+    implements DatabaseExecutor, ColumnarQueryExecutor {
+  Database get _db;
 
-  Database._(this._isolate, this.path);
+  /// The transaction this executor was handed out for.
+  TransactionScope? get _own => null;
 
-  /// Stream of table names that have been modified
-  Stream<String> get changeStream => _isolate.changeStream;
-
-  static Future<Database> open(
-    String path, {
-    List<SqlFunction>? customFunctions,
-    String? password,
-  }) async {
-    final isolate = createDatabaseIsolate();
-    if (customFunctions != null && customFunctions.isNotEmpty) {
-      isolate.registerFunctions(customFunctions);
-    }
-    await isolate.start();
-    await isolate.open(path, password: password);
-    return Database._(isolate, path);
-  }
+  Future<T> _guarded<T>(
+    Future<T> Function() action, {
+    required String table,
+    Iterable<String>? columns,
+  }) => _wrapException(
+    () => _db._enter(_own, alone: false, (_) => action()),
+    table: table,
+    columns: columns,
+  );
 
   @override
-  Future<void> execute(String sql, [List<Object?>? arguments]) =>
-      _wrapException(
-        () => _isolate.execute(sql, arguments),
-        table: _parseTableFromSql(sql),
-        sql: sql,
-      );
+  Future<void> execute(String sql, [List<Object?>? arguments]) => _guarded(
+    () => _db._isolate.execute(sql, arguments),
+    table: _parseTableFromSql(sql),
+    columns: _parseInsertColumns(sql),
+  );
 
   @override
   Future<List<Map<String, Object?>>> rawQuery(
     String sql, [
     List<Object?>? arguments,
-  ]) => _wrapException(
-    () => _isolate.query(sql, arguments),
+  ]) => _guarded(
+    () => _db._isolate.query(sql, arguments),
     table: _parseTableFromSql(sql),
-    sql: sql,
   );
 
   @override
   Future<ColumnarRows> rawQueryColumnar(
     String sql, [
     List<Object?>? arguments,
-  ]) => _wrapException(
+  ]) => _guarded(
     () async {
-      final (columns, rows) = await _isolate.queryColumnar(sql, arguments);
+      final (columns, rows) = await _db._isolate.queryColumnar(sql, arguments);
       return ColumnarRows(columns, rows);
     },
     table: _parseTableFromSql(sql),
-    sql: sql,
   );
 
   @override
@@ -83,10 +77,9 @@ class Database implements DatabaseExecutor, ColumnarQueryExecutor {
     if (orderBy != null) sql.write(' ORDER BY $orderBy');
     if (limit != null) sql.write(' LIMIT $limit');
     if (offset != null) sql.write(' OFFSET $offset');
-    return _wrapException(
-      () => _isolate.query(sql.toString(), whereArgs),
+    return _guarded(
+      () => _db._isolate.query(sql.toString(), whereArgs),
       table: table,
-      sql: sql.toString(),
     );
   }
 
@@ -96,24 +89,17 @@ class Database implements DatabaseExecutor, ColumnarQueryExecutor {
     Map<String, Object?> values, {
     String? nullColumnHack,
     ConflictAlgorithm? conflictAlgorithm,
-  }) async {
-    final columns = values.keys.toList();
-    final placeholders = List.filled(columns.length, '?').join(', ');
-    final conflictClause = conflictAlgorithm != null
-        ? ' OR ${_conflictToString(conflictAlgorithm)}'
-        : '';
-    final sql =
-        'INSERT$conflictClause INTO $table (${columns.join(', ')}) VALUES ($placeholders)';
-    return _wrapException(
-      () async {
-        await _isolate.execute(sql, columns.map((c) => values[c]).toList());
-        return _isolate
-            .query('SELECT last_insert_rowid() as id')
-            .then((r) => r.first['id']! as int);
-      },
+  }) {
+    return _guarded(
+      () => _db._isolate.insert(
+        table,
+        values,
+        conflict: conflictAlgorithm == null
+            ? null
+            : _conflictToString(conflictAlgorithm),
+      ),
       table: table,
-      values: values,
-      sql: sql,
+      columns: values.keys,
     );
   }
 
@@ -124,73 +110,22 @@ class Database implements DatabaseExecutor, ColumnarQueryExecutor {
     String? where,
     List<Object?>? whereArgs,
     ConflictAlgorithm? conflictAlgorithm,
-  }) => _wrapException(
-    () => _isolate.update(table, values, where: where, whereArgs: whereArgs),
+  }) => _guarded(
+    () =>
+        _db._isolate.update(table, values, where: where, whereArgs: whereArgs),
     table: table,
-    values: values,
+    columns: values.keys,
   );
 
   @override
   Future<int> delete(String table, {String? where, List<Object?>? whereArgs}) =>
-      _wrapException(
-        () => _isolate.delete(table, where: where, whereArgs: whereArgs),
+      _guarded(
+        () => _db._isolate.delete(table, where: where, whereArgs: whereArgs),
         table: table,
       );
 
   @override
-  Batch batch() => SqliteBatch._(this, nested: false);
-
-  /// Current transaction nesting depth: 0 = no active transaction.
-  int _transactionDepth = 0;
-
-  /// Runs [action] inside a transaction.
-  ///
-  /// Nested calls are supported via SQLite savepoints: the outermost call
-  /// issues `BEGIN`/`COMMIT`, inner calls create a `SAVEPOINT` that is
-  /// released on success or rolled back on failure — so a failed inner
-  /// transaction undoes only its own writes, while the outer transaction
-  /// decides independently whether to commit.
-  Future<T> transaction<T>(Future<T> Function(Transaction txn) action) async {
-    final txn = Transaction._(this);
-    final depth = _transactionDepth;
-    final savepoint = 'phorm_sp_$depth';
-
-    await execute(depth == 0 ? 'BEGIN' : 'SAVEPOINT $savepoint');
-    _transactionDepth++;
-    try {
-      final result = await action(txn);
-      await execute(depth == 0 ? 'COMMIT' : 'RELEASE SAVEPOINT $savepoint');
-      return result;
-    } catch (e) {
-      await _undo(savepoint: depth == 0 ? null : savepoint);
-      rethrow;
-    } finally {
-      _transactionDepth--;
-    }
-  }
-
-  /// Rolls back to [savepoint], or the whole transaction without one.
-  Future<void> _undo({String? savepoint}) async {
-    try {
-      if (savepoint == null) {
-        await execute('ROLLBACK');
-      } else {
-        await execute('ROLLBACK TO SAVEPOINT $savepoint');
-        await execute('RELEASE SAVEPOINT $savepoint');
-      }
-    } catch (_) {
-      // Some errors (a full disk, ON CONFLICT ROLLBACK) make SQLite undo the
-      // whole transaction by itself, and there is nothing left to roll back.
-      // The caller is about to get the error that caused it; this one would
-      // only hide it.
-    }
-  }
-
-  Future<int> getVersion() => _isolate.getVersion();
-
-  Future<void> setVersion(int version) => _isolate.setVersion(version);
-
-  Future<void> close() => _isolate.stop();
+  Batch batch() => SqliteBatch._(this);
 
   String _conflictToString(ConflictAlgorithm algorithm) {
     switch (algorithm) {
@@ -208,100 +143,189 @@ class Database implements DatabaseExecutor, ColumnarQueryExecutor {
   }
 }
 
+/// SQLite database implementation of the DatabaseExecutor interface.
+class Database extends _SqliteExecutor {
+  final DatabaseIsolate _isolate;
+  final String path;
+  final _gate = TransactionGate();
+
+  Database._(this._isolate, this.path);
+
+  @override
+  Database get _db => this;
+
+  /// Stream of table names that have been modified
+  Stream<String> get changeStream => _isolate.changeStream;
+
+  static Future<Database> open(
+    String path, {
+    List<SqlFunction>? customFunctions,
+    String? password,
+  }) async {
+    final isolate = createDatabaseIsolate();
+    if (customFunctions != null && customFunctions.isNotEmpty) {
+      isolate.registerFunctions(customFunctions);
+    }
+    await isolate.start();
+    await isolate.open(path, password: password);
+    return Database._(isolate, path);
+  }
+
+  /// Runs [action] inside a transaction.
+  ///
+  /// Transactions that have nothing to do with each other run one after the
+  /// other, and statements from outside wait for the open one to end.
+  ///
+  /// A call made from within [action] is nested: it becomes a savepoint that
+  /// is released on success or rolled back on failure — so a failed inner
+  /// transaction undoes only its own writes, while the outer transaction
+  /// decides independently whether to commit.
+  ///
+  /// [onBegin] and [onEnd] are called for an outermost transaction only, while
+  /// nothing else can touch the database yet. With [immediate] it takes the
+  /// write lock at once, so what it reads stays true until it writes.
+  Future<T> transaction<T>(
+    Future<T> Function(Transaction txn) action, {
+    @internal void Function()? onBegin,
+    @internal void Function({required bool committed})? onEnd,
+    @internal bool immediate = false,
+  }) => _runTransaction(
+    null,
+    action,
+    onBegin: onBegin,
+    onEnd: onEnd,
+    immediate: immediate,
+  );
+
+  Future<T> _runTransaction<T>(
+    TransactionScope? own,
+    Future<T> Function(Transaction txn) action, {
+    void Function()? onBegin,
+    void Function({required bool committed})? onEnd,
+    bool immediate = false,
+  }) => _enter(own, alone: true, (parent) async {
+    final scope = TransactionScope(parent);
+    final outermost = parent == null;
+    final savepoint = outermost ? null : 'phorm_sp_${scope.depth}';
+
+    await _isolate.execute(
+      outermost
+          ? (immediate ? 'BEGIN IMMEDIATE' : 'BEGIN')
+          : 'SAVEPOINT $savepoint',
+    );
+    if (outermost) onBegin?.call();
+    try {
+      final result = await runZoned(
+        () => action(Transaction._(this, scope)),
+        zoneValues: {this: scope},
+      );
+      // Alone: something started in [action] but not awaited is let finish.
+      await scope.gate.alone(() {
+        scope.isOpen = false;
+        return _isolate.execute(outermost ? 'COMMIT' : 'RELEASE $savepoint');
+      });
+      if (outermost) onEnd?.call(committed: true);
+      return result;
+    } catch (_) {
+      await scope.gate.alone(() {
+        scope.isOpen = false;
+        return _undo(savepoint);
+      });
+      if (outermost) onEnd?.call(committed: false);
+      rethrow;
+    }
+  });
+
+  /// Rolls back to [savepoint], or the whole transaction without one.
+  Future<void> _undo(String? savepoint) async {
+    try {
+      if (savepoint == null) {
+        await _isolate.execute('ROLLBACK');
+      } else {
+        await _isolate.execute('ROLLBACK TO $savepoint');
+        await _isolate.execute('RELEASE $savepoint');
+      }
+    } catch (_) {
+      // Some errors (a full disk, ON CONFLICT ROLLBACK) make SQLite undo the
+      // whole transaction by itself, and there is nothing left to roll back.
+      // The caller is about to get the error that caused it; this one would
+      // only hide it.
+    }
+  }
+
+  /// Runs [action] in the transaction it belongs to, if any, and in turn.
+  Future<T> _enter<T>(
+    TransactionScope? own,
+    Future<T> Function(TransactionScope? scope) action, {
+    required bool alone,
+  }) {
+    final scope = _scopeFor(own);
+    // By far the most common case: no transaction, so none that could end.
+    if (scope == null) {
+      return alone
+          ? _gate.alone(() => action(null))
+          : _gate.together(() => action(null));
+    }
+    return _enterOpen(own, action, alone: alone);
+  }
+
+  Future<T> _enterOpen<T>(
+    TransactionScope? own,
+    Future<T> Function(TransactionScope? scope) action, {
+    required bool alone,
+  }) async {
+    while (true) {
+      final scope = _scopeFor(own);
+      final gate = scope?.gate ?? _gate;
+      var ended = false;
+      Future<T?> run() async {
+        // The transaction may have ended while this was waiting in it.
+        ended = !(scope?.isOpen ?? true);
+        return ended ? null : await action(scope);
+      }
+
+      final result = await (alone ? gate.alone(run) : gate.together(run));
+      if (!ended) return result as T;
+    }
+  }
+
+  /// The open transaction that a call made here and now is part of.
+  ///
+  /// The zone knows it even when the `txn` was not passed along. Within a
+  /// nested transaction the innermost one counts, also for the outer `txn`.
+  TransactionScope? _scopeFor(TransactionScope? own) {
+    var current = Zone.current[this] as TransactionScope?;
+    while (current != null && !current.isOpen) {
+      current = current.parent;
+    }
+    if (own == null || !own.isOpen) return current;
+    return (current?.isWithin(own) ?? false) ? current : own;
+  }
+
+  Future<int> getVersion() => _isolate.getVersion();
+
+  Future<void> setVersion(int version) => _isolate.setVersion(version);
+
+  Future<void> close() => _isolate.stop();
+}
+
 /// SQLite Transaction wrapper implementing DatabaseExecutor from `phorm`.
-class Transaction implements DatabaseExecutor, ColumnarQueryExecutor {
+class Transaction extends _SqliteExecutor {
+  Transaction._(this._db, this._own);
+
+  @override
   final Database _db;
 
-  Transaction._(this._db);
-
   @override
-  Future<void> execute(String sql, [List<Object?>? arguments]) =>
-      _db.execute(sql, arguments);
-
-  @override
-  Future<List<Map<String, Object?>>> rawQuery(
-    String sql, [
-    List<Object?>? arguments,
-  ]) => _db.rawQuery(sql, arguments);
-
-  @override
-  Future<ColumnarRows> rawQueryColumnar(
-    String sql, [
-    List<Object?>? arguments,
-  ]) => _db.rawQueryColumnar(sql, arguments);
-
-  @override
-  Future<List<Map<String, Object?>>> query(
-    String table, {
-    bool? distinct,
-    List<String>? columns,
-    String? where,
-    List<Object?>? whereArgs,
-    String? groupBy,
-    String? having,
-    String? orderBy,
-    int? limit,
-    int? offset,
-  }) => _db.query(
-    table,
-    distinct: distinct,
-    columns: columns,
-    where: where,
-    whereArgs: whereArgs,
-    groupBy: groupBy,
-    having: having,
-    orderBy: orderBy,
-    limit: limit,
-    offset: offset,
-  );
-
-  @override
-  Future<int> insert(
-    String table,
-    Map<String, Object?> values, {
-    String? nullColumnHack,
-    ConflictAlgorithm? conflictAlgorithm,
-  }) => _db.insert(
-    table,
-    values,
-    nullColumnHack: nullColumnHack,
-    conflictAlgorithm: conflictAlgorithm,
-  );
-
-  @override
-  Future<int> update(
-    String table,
-    Map<String, Object?> values, {
-    String? where,
-    List<Object?>? whereArgs,
-    ConflictAlgorithm? conflictAlgorithm,
-  }) => _db.update(
-    table,
-    values,
-    where: where,
-    whereArgs: whereArgs,
-    conflictAlgorithm: conflictAlgorithm,
-  );
-
-  @override
-  Future<int> delete(String table, {String? where, List<Object?>? whereArgs}) =>
-      _db.delete(table, where: where, whereArgs: whereArgs);
-
-  @override
-  Batch batch() => SqliteBatch._(_db, nested: true);
+  final TransactionScope _own;
 }
 
 /// SQLite Batch implementation of the Batch interface from `phorm`.
 class SqliteBatch implements Batch {
-  final Database _db;
+  final _SqliteExecutor _executor;
   final _operations = <_BatchOp>[];
 
-  /// Whether the batch belongs to an open transaction. SQLite has no
-  /// transactions inside transactions, so it then runs in a savepoint: a
-  /// failed batch undoes only its own writes.
-  final bool _nested;
-
-  SqliteBatch._(this._db, {required bool nested}) : _nested = nested;
+  SqliteBatch._(this._executor);
 
   @override
   void insert(
@@ -358,31 +382,33 @@ class SqliteBatch implements Batch {
     // unit — instead of one isolate round-trip per operation, which
     // dominates the cost of large batches. Only taken when per-operation
     // results are not requested.
+    final db = _executor._db;
     if ((noResult ?? false) && !(continueOnError ?? false)) {
       final ops = _toIsolateOperations();
       if (ops != null) {
-        await _db._isolate.sendBatchCommand(ops, nested: _nested);
+        // SQLite has no transactions inside transactions: in an open one the
+        // batch runs in a savepoint, and a failure undoes only its own writes.
+        await db._enter(
+          _executor._own,
+          alone: false,
+          (scope) => db._isolate.sendBatchCommand(ops, nested: scope != null),
+        );
         return [];
       }
     }
 
-    await _db.execute(_nested ? 'SAVEPOINT $batchSavepoint' : 'BEGIN');
-    try {
+    return db._runTransaction(_executor._own, (txn) async {
       final results = <Object?>[];
       for (final op in _operations) {
         try {
-          results.add(await op.execute(_db));
+          results.add(await op.execute(txn));
         } catch (e) {
           if (!(continueOnError ?? false)) rethrow;
           results.add(e);
         }
       }
-      await _db.execute(_nested ? 'RELEASE $batchSavepoint' : 'COMMIT');
       return (noResult ?? false) ? [] : results;
-    } catch (_) {
-      await _db._undo(savepoint: _nested ? batchSavepoint : null);
-      rethrow;
-    }
+    });
   }
 
   /// Maps the queued operations to isolate [BatchOperation]s, or returns
@@ -521,7 +547,7 @@ class _BatchOp {
       whereArgs = null,
       conflictAlgorithm = null;
 
-  Future<Object?> execute(Database db) async {
+  Future<Object?> execute(DatabaseExecutor db) async {
     switch (type) {
       case 'insert':
         return db.insert(
@@ -554,8 +580,7 @@ class _BatchOp {
 Future<T> _wrapException<T>(
   Future<T> Function() action, {
   required String table,
-  Map<String, Object?>? values,
-  String? sql,
+  Iterable<String>? columns,
 }) async {
   try {
     return await action();
@@ -569,8 +594,8 @@ Future<T> _wrapException<T>(
       }
 
       String? column;
-      if (constraint != null && values != null) {
-        final sortedKeys = values.keys.toList()
+      if (constraint != null && columns != null) {
+        final sortedKeys = columns.toList()
           ..sort((a, b) => b.length.compareTo(a.length));
         for (final key in sortedKeys) {
           if (constraint.contains(key)) {
@@ -605,9 +630,15 @@ Future<T> _wrapException<T>(
   }
 }
 
+/// The columns of `INSERT INTO table (a, b) …`, to name the one a CHECK is on.
+List<String>? _parseInsertColumns(String sql) => RegExp(
+  r'^INSERT\s[^(]*\(([^)]*)\)',
+  caseSensitive: false,
+).firstMatch(sql)?.group(1)?.replaceAll('"', '').split(', ');
+
 String _parseTableFromSql(String sql) {
   final insertMatch = RegExp(
-    r'INSERT\s+(?:OR\s+\w+\s+)?INTO\s+(\w+)',
+    r'INSERT\s+(?:OR\s+\w+\s+)?INTO\s+"?(\w+)',
     caseSensitive: false,
   ).firstMatch(sql);
   if (insertMatch != null) return insertMatch.group(1)!;

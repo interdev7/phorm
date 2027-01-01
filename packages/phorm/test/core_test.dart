@@ -93,6 +93,9 @@ class _RecordingExecutor implements DatabaseExecutor {
   List<Map<String, Object?>> rawQueryResult = const [];
   List<Map<String, Object?>> queryResult = const [];
   int insertResult = 1;
+
+  /// How long a read takes; none by default.
+  Duration? readTime;
   int updateResult = 1;
   int deleteResult = 1;
 
@@ -123,6 +126,7 @@ class _RecordingExecutor implements DatabaseExecutor {
     calls.add('rawQuery');
     lastSql = sql;
     lastArgs = arguments;
+    if (readTime != null) await Future<void>.delayed(readTime!);
     return rawQueryResult;
   }
 
@@ -893,6 +897,100 @@ void main() {
 
       expect(emitted.length, 2);
       expect(emitted.first.single.id, 1);
+    });
+
+    group('subscription', () {
+      late _FakeDb db;
+      late PhormCore<_User> core;
+      int reads() => exec.calls.where((c) => c == 'rawQuery').length;
+
+      setUp(() {
+        exec.rawQueryResult = [
+          {'id': 1, 'name': 'A'},
+        ];
+        final users = _usersTable();
+        db = _FakeDb([users], exec);
+        core = PhormCore<_User>(dbManager: db, table: users);
+      });
+      tearDown(() => db.close());
+
+      test('is let go of at once when cancelled', () async {
+        for (final stream in [core.watchOne(1), core.watchAll()]) {
+          final sub = stream.listen((_) {});
+          await pumpEventQueue();
+          expect(db.changes.hasListener, isTrue);
+          await sub.cancel().timeout(const Duration(seconds: 1));
+          expect(db.changes.hasListener, isFalse);
+        }
+      });
+
+      test('emits nothing when cancelled during a read', () async {
+        final emitted = <Object?>[];
+        final sub = core.watchAll().listen(emitted.add);
+        await sub.cancel();
+        await pumpEventQueue();
+        expect(emitted, isEmpty);
+      });
+
+      test('does not miss a change made during the first read', () async {
+        final emitted = <Object?>[];
+        final sub = core.watchAll().listen(emitted.add);
+        db.changes.add('users');
+        await pumpEventQueue();
+        expect(emitted, hasLength(2));
+        await sub.cancel();
+      });
+
+      test('a burst of changes takes one more read, not one each', () async {
+        final sub = core.watchAll().listen((_) {});
+        await pumpEventQueue();
+        final before = reads();
+        exec.readTime = const Duration(milliseconds: 10);
+        for (var i = 0; i < 20; i++) {
+          db.changes.add('users');
+        }
+        await Future<void>.delayed(const Duration(milliseconds: 100));
+        // One for the first change and one for all that came while it ran.
+        expect(reads() - before, 2);
+        await sub.cancel();
+      });
+
+      test('a paused one reads once it is resumed', () async {
+        final emitted = <Object?>[];
+        final sub = core.watchAll().listen(emitted.add);
+        await pumpEventQueue();
+        sub.pause();
+        db.changes
+          ..add('users')
+          ..add('users');
+        await pumpEventQueue();
+        expect(emitted, hasLength(1));
+        sub.resume();
+        await pumpEventQueue();
+        expect(emitted, hasLength(2));
+        await sub.cancel();
+      });
+
+      test('ends when the database is closed', () async {
+        final done = expectLater(
+          core.watchAll(),
+          emitsInOrder([isA<List<_User>>(), emitsDone]),
+        );
+        await pumpEventQueue();
+        await db.changes.close();
+        await done;
+      });
+
+      test('an error in a read reaches the listener and ends it', () async {
+        exec.rawQueryResult = [
+          {'id': 'not a number'},
+        ];
+        await expectLater(
+          core.watchAll(),
+          emitsInOrder([emitsError(anything), emitsDone]),
+        );
+        expect(db.changes.hasListener, isFalse);
+      });
     });
   });
 

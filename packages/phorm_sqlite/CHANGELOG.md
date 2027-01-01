@@ -1,5 +1,40 @@
 # Changelog
 
+## [1.11.1]
+
+- **Fix lost writes when transactions overlap.** A transaction started while
+  an unrelated one was open became part of it, reported success and was lost
+  if the other rolled back; so were single statements. Independent
+  transactions now run one after the other, and other queries wait for the
+  open one. Nested transactions are still savepoints.
+- **Fix the row id returned by `insert`** when several run at the same time.
+- A failed CHECK in `upsert` names its table and column again.
+- **Creating and upgrading a database is now one transaction**, the version
+  number included. An app killed on its first start could be left with a file
+  that never opened again ("table already exists"); such files are repaired.
+- **Fix related rows deleted when a migration rebuilds a table.** `DROP TABLE`
+  cascaded to the tables that refer to it. Foreign keys are now off for such
+  an upgrade and checked at its end: if it leaves rows without their parent,
+  it is undone with a `StateError`.
+- **Fix new installs failing with "duplicate column name"** when the schema is
+  that of the current model, as generated, and the table has migrations too.
+  Adding, renaming or dropping a column and creating an index are skipped when
+  the schema already has the result.
+- **Behavior change:** opening a database of a newer version throws a
+  `StateError` and leaves the file alone. It used to delete the file, and then
+  hang. Call `reset()` to delete the database on purpose.
+- Fix an upgrade that adds a column together with its `IF NOT EXISTS` index.
+- Fix schemas with a column named `end`, `;` within quotes or comments, or
+  `CASE … END` in a trigger.
+- Fix the second of two migrations with the same version, description and
+  priority never running.
+- `autoMigrate` no longer mistakes columns like `checked` or `unique_code` for
+  constraints, and skips columns with a non-constant default instead of
+  failing to open.
+- `getCurrentFileVersion` works with an absolute path and a password.
+- A connection waits up to 5 seconds for another one that is writing, instead
+  of failing at once with "database is locked".
+
 ## [1.11.0]
 
 - `upsert` and `upsertBatch` no longer delete related rows through

@@ -12,6 +12,7 @@ import 'package:phorm/phorm.dart';
 
 import 'auto_migrator.dart';
 import 'database_adapter.dart';
+import 'schema_statements.dart';
 import 'sql_function.dart';
 import 'sqlite_dialect.dart';
 
@@ -215,17 +216,7 @@ class DB implements PhormDatabase {
 
   /// Initializes the database connection
   Future<Database> _initDatabase() async {
-    final String path;
-    if (databaseName == ':memory:' || kIsWeb) {
-      // On web the name is used as-is (IndexedDB store), no filesystem path.
-      path = databaseName;
-    } else if (databaseName.startsWith('/') || databaseName.contains(r':\')) {
-      // Absolute path provided
-      path = databaseName;
-    } else {
-      // Relative path - use getDatabasesPath
-      path = join(await getDatabasesPath(), databaseName);
-    }
+    final path = await _resolvePath();
 
     // SQLite does not create intermediate directories; on desktop the
     // default location (.../Application Support/<app>/databases/) may not
@@ -251,24 +242,23 @@ class DB implements PhormDatabase {
 
       final currentVersion = await db.getVersion();
 
-      if (currentVersion == 0) {
-        await _onCreate(db, version);
-        await db.setVersion(version);
-      } else if (currentVersion < version) {
-        await _onUpgrade(db, currentVersion, version);
-        await db.setVersion(version);
-      } else if (currentVersion > version) {
-        // coverage:ignore-start
-        // NOTE: _onDowngrade re-enters `database` while `_initCompleter` is
-        // still pending, which deadlocks. This branch is untested/unsupported
-        // until that is fixed; excluded from coverage.
-        await _onDowngrade(db, currentVersion, version);
-        await db.setVersion(version);
-        // coverage:ignore-end
+      if (currentVersion > version) {
+        throw StateError(
+          'Database "$databaseName" has version $currentVersion, but this app '
+          'only knows version $version: it was last opened by a newer app. '
+          'It was left as it is. Raise `version` to at least $currentVersion, '
+          'or call `reset()` to delete the database with all its data.',
+        );
+      }
+      if (currentVersion < version) {
+        await _migrate(db);
       }
 
       if (autoMigrate) {
-        await _autoMigrateSchema(db);
+        await db.transaction(
+          (_) => _autoMigrateSchema(db),
+          immediate: true,
+        );
       }
 
       return db;
@@ -313,81 +303,149 @@ class DB implements PhormDatabase {
   Future<void> _onConfigure(Database db) async {
     // Enable foreign keys if needed
     await db.execute('PRAGMA foreign_keys = ON');
+    // Another process or isolate may be upgrading the same file: wait for it
+    // instead of failing with "database is locked".
+    await db.execute('PRAGMA busy_timeout = 5000');
   }
 
-  /// Database creation callback (first run)
-  Future<void> _onCreate(Database db, int version) async {
-    logger?.info('Creating new database (v$version)');
-
-    // 1. Create migrations tracking table
-    await _createMigrationsTable(db);
-
-    // 2. Create all tables
-    for (final table in tables) {
-      await _createTable(db, table);
+  /// Where the database is: a file path, or only a name on the web.
+  Future<String> _resolvePath() async {
+    if (databaseName == ':memory:' ||
+        kIsWeb ||
+        databaseName.startsWith('/') ||
+        databaseName.contains(r':\')) {
+      return databaseName;
     }
-
-    // 3. Mark all migrations as applied (since we're creating from scratch)
-    await _applyPendingMigrations(db, 0, version);
-
-    logger?.info('Database created successfully');
+    return join(await getDatabasesPath(), databaseName);
   }
 
-  /// Database upgrade callback (version increase)
-  Future<void> _onUpgrade(Database db, int oldVersion, int newVersion) async {
-    logger?.info('Upgrading database from v$oldVersion to v$newVersion');
+  /// Creates the database or brings it up to [version].
+  ///
+  /// Everything, the version number included, is one transaction: whatever
+  /// goes wrong, the file stays as it was and the next open starts over.
+  Future<void> _migrate(Database db) async {
+    try {
+      await db.transaction((_) => _createOrUpgrade(db), immediate: true);
+    } on _ForeignKeysInTheWay {
+      // A migration rebuilds a table that others refer to. With foreign keys
+      // on, DROP TABLE would delete the rows that refer to it. They can only
+      // be switched off outside a transaction, hence the second attempt.
+      await db.execute('PRAGMA foreign_keys = OFF');
+      await db.transaction((_) async {
+        final before = await _orphans(db);
+        await _createOrUpgrade(db, foreignKeys: false);
+        final after = await _orphans(db);
+        if (before == null || after == null) return;
+        for (final MapEntry(key: (child, parent), value: count)
+            in after.entries) {
+          if (count > (before[(child, parent)] ?? 0)) {
+            throw StateError(
+              'The migrations leave rows in "$child" that refer to missing '
+              'rows of "$parent". Nothing was changed.',
+            );
+          }
+        }
+      }, immediate: true);
+      await db.execute('PRAGMA foreign_keys = ON');
+    }
+  }
 
-    // 1. Ensure migrations table exists
-    await _createMigrationsTable(db);
-
-    for (final table in tables) {
-      // Check table existence in sqlite_master system table
-      final tableCheck = await db.rawQuery(
-        "SELECT name FROM sqlite_master WHERE type='table' AND name=?",
-        [table.name],
+  /// How many rows refer to a missing one, by their table and the table they
+  /// refer to; `null` if the foreign keys are declared in a way that SQLite
+  /// cannot check.
+  Future<Map<(String, String), int>?> _orphans(Database db) async {
+    try {
+      final rows = await db.rawQuery(
+        'SELECT c."table" AS child, c.parent AS parent, count(*) AS n '
+        'FROM pragma_foreign_key_check c WHERE EXISTS (SELECT 1 '
+        "FROM sqlite_master m WHERE m.type = 'table' "
+        'AND lower(m.name) = lower(c.parent)) GROUP BY 1, 2',
       );
+      return {
+        for (final row in rows)
+          (row['child']! as String, row['parent']! as String): row['n']! as int,
+      };
+    } on Object catch (e, st) {
+      logger?.error('Foreign keys could not be checked', e, st);
+      return null;
+    }
+  }
 
-      if (tableCheck.isEmpty) {
-        logger?.info('New table detected: ${table.name}. Creating...');
-        await _createTable(db, table);
+  Future<bool> _tableExists(Database db, String name) async {
+    final found = await db.rawQuery(
+      "SELECT 1 FROM sqlite_master WHERE type = 'table' "
+      'AND lower(name) = lower(?)',
+      [name],
+    );
+    return found.isNotEmpty;
+  }
+
+  /// Runs inside the transaction of [_migrate].
+  Future<void> _createOrUpgrade(Database db, {bool foreignKeys = true}) async {
+    // Read again under the write lock: another process may have just upgraded
+    // the same file.
+    final from = await db.getVersion();
+    if (from >= version) return;
+
+    logger?.info(
+      from == 0
+          ? 'Creating new database (v$version)'
+          : 'Upgrading database from v$from to v$version',
+    );
+
+    if (from == 0) await _removeUnfinished(db);
+    await _createMigrationsTable(db);
+
+    final existing = <Table>[];
+    for (final table in tables) {
+      if (await _tableExists(db, table.name)) {
+        existing.add(table);
+        // Auto-generated pivot tables may be new; migrations may fill them.
+        await _createIfMissing(db, table, pivots: true);
       } else {
-        // Table already exists — still ensure any IF NOT EXISTS-guarded
-        // objects (e.g. auto-generated pivot tables) are present.
-        await _ensureIdempotentSchemaObjects(db, table);
+        await _createTable(db, table);
       }
     }
 
-    // 2. Apply pending migrations
-    await _applyPendingMigrations(db, oldVersion, newVersion);
+    await _applyPendingMigrations(
+      db,
+      from,
+      version,
+      _MigrationExecutor(
+        db,
+        logger: logger,
+        isNew: existing.isEmpty,
+        foreignKeys: foreignKeys,
+      ),
+    );
 
-    logger?.info('Database upgraded successfully');
-  }
-
-  /// Database downgrade callback (version decrease)
-  // coverage:ignore-start
-  Future<void> _onDowngrade(Database db, int oldVersion, int newVersion) async {
-    logger?.info('Downgrading database from v$oldVersion to v$newVersion');
-
-    // Close current connection
-    await db.close();
-
-    // Delete database file (not possible on web — IndexedDB store stays;
-    // the recreate below still resets the schema version).
-    if (databaseName != ':memory:' && !kIsWeb) {
-      final path = join(await getDatabasesPath(), databaseName);
-      final file = File(path);
-      if (await file.exists()) {
-        await file.delete();
-      }
+    // Indexes come last: they may be on columns the migrations have added.
+    for (final table in existing) {
+      await _createIfMissing(db, table, pivots: false);
     }
 
-    // Recreate with new version
-    _database = null;
-    await database;
-
-    logger?.info('Database downgraded by recreation');
+    await db.execute('PRAGMA user_version = $version');
+    logger?.info('Database is now at v$version');
   }
-  // coverage:ignore-end
+
+  /// Versions of phorm before 1.11.1 created the tables one by one and could
+  /// be interrupted, leaving a file that no longer opened. Such tables are
+  /// empty and no migration is recorded: they are dropped to start afresh.
+  Future<void> _removeUnfinished(Database db) async {
+    if (!await _tableExists(db, _migrationsTable)) return;
+    if ((await db.query(_migrationsTable, limit: 1)).isNotEmpty) return;
+
+    final left = <Table>[];
+    for (final table in tables) {
+      if (!await _tableExists(db, table.name)) continue;
+      if ((await db.query(table.name, limit: 1)).isNotEmpty) return;
+      left.add(table);
+    }
+    for (final table in left) {
+      logger?.info('Dropping unfinished empty table: ${table.name}');
+      await db.execute('DROP TABLE "${table.name}"');
+    }
+  }
 
   /// Synchronizes every registered table's schema with the live database:
   /// creates missing tables and applies safe additive changes (new columns,
@@ -398,12 +456,7 @@ class DB implements PhormDatabase {
     final migrator = AutoMigrator(logger: logger);
 
     for (final table in tables) {
-      final tableCheck = await db.rawQuery(
-        "SELECT name FROM sqlite_master WHERE type='table' AND name=?",
-        [table.name],
-      );
-
-      if (tableCheck.isEmpty) {
+      if (!await _tableExists(db, table.name)) {
         logger?.info('autoMigrate: new table detected: ${table.name}');
         await _createTable(db, table);
         continue;
@@ -412,7 +465,7 @@ class DB implements PhormDatabase {
       await migrator.syncTable(
         db,
         table,
-        _splitSchemaStatements(table.schema),
+        splitStatements(table.schema),
       );
     }
   }
@@ -438,60 +491,16 @@ class DB implements PhormDatabase {
     ''');
   }
 
-  /// Splits a schema string into individual SQL statements.
-  ///
-  /// Uses smart splitting so trigger bodies (BEGIN...END blocks) are not broken
-  /// apart on their internal semicolons.
-  List<String> _splitSchemaStatements(String schema) {
-    final statements = <String>[];
-    final rawParts = schema.split(';');
-    var currentStatement = '';
-
-    for (final part in rawParts) {
-      // The running statement is re-read every iteration (BEGIN/END
-      // counting), so a StringBuffer would not help here.
-      // ignore: use_string_buffers
-      currentStatement += part;
-      final normalized = currentStatement.toUpperCase();
-
-      // Count BEGIN and END blocks to handle triggers
-      final beginCount = RegExp(r'\bBEGIN\b').allMatches(normalized).length;
-      final endCount = RegExp(r'\bEND\b').allMatches(normalized).length;
-
-      if (beginCount == endCount) {
-        final trimmed = currentStatement.trim();
-        if (trimmed.isNotEmpty) {
-          statements.add(trimmed);
-        }
-        currentStatement = '';
-      } else {
-        currentStatement += ';';
-      }
-    }
-
-    return statements;
-  }
-
-  /// Extracts the table name from a `CREATE TABLE [IF NOT EXISTS] <name>`
-  /// statement, or `null` if the statement is not a CREATE TABLE.
-  String? _createTableTargetName(String statement) {
-    final match = RegExp(
-      r'CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?["`\[]?(\w+)',
-      caseSensitive: false,
-    ).firstMatch(statement);
-    return match?.group(1);
-  }
-
   /// Creates a single table with its schema
   Future<void> _createTable(Database db, Table table) async {
     try {
       logger?.info('Creating table: ${table.name}');
 
-      for (final statement in _splitSchemaStatements(table.schema)) {
+      for (final statement in splitStatements(table.schema)) {
         // A schema may carry extra CREATE TABLE statements (e.g. an
         // auto-generated pivot table from @ManyToMany(createPivot: true)).
         // Surface those so the developer knows a pivot was created too.
-        final target = _createTableTargetName(statement);
+        final target = createdTableName(statement);
         if (target != null && target != table.name) {
           logger?.info(
             'Also creating pivot table: $target (from ${table.name} relationships)',
@@ -505,23 +514,26 @@ class DB implements PhormDatabase {
     }
   }
 
-  /// Executes the idempotent (`IF NOT EXISTS`) statements from a table's schema.
+  /// Executes the `IF NOT EXISTS` statements from the schema of a table that
+  /// already exists: those that create [pivots], or all others.
   ///
-  /// Used on upgrade to ensure auto-generated pivot tables (and any other
-  /// `IF NOT EXISTS`-guarded objects) are created even when the owning model
-  /// table already exists — e.g. when a `@ManyToMany(createPivot: true)`
-  /// relationship is added to an existing model in a later version.
-  Future<void> _ensureIdempotentSchemaObjects(Database db, Table table) async {
-    for (final statement in _splitSchemaStatements(table.schema)) {
-      if (statement.toUpperCase().contains('IF NOT EXISTS')) {
-        final target = _createTableTargetName(statement);
-        if (target != null && target != table.name) {
-          logger?.info(
-            'Also creating pivot table: $target (from ${table.name} relationships)',
-          );
-        }
-        await db.execute(statement);
+  /// So a `@ManyToMany(createPivot: true)` relationship or an index can be
+  /// added to an existing model in a later version.
+  Future<void> _createIfMissing(
+    Database db,
+    Table table, {
+    required bool pivots,
+  }) async {
+    for (final statement in splitStatements(table.schema)) {
+      if (!isIdempotent(statement)) continue;
+      final target = createdTableName(statement);
+      if ((target != null) != pivots) continue;
+      if (target != null && target != table.name) {
+        logger?.info(
+          'Also creating pivot table: $target (from ${table.name} relationships)',
+        );
       }
+      await db.execute(statement);
     }
   }
 
@@ -558,6 +570,7 @@ class DB implements PhormDatabase {
     Database db,
     int fromVersion,
     int toVersion,
+    _MigrationExecutor executor,
   ) async {
     // Collect all migrations in the version range
     final pendingMigrations = <_PendingMigration>[];
@@ -587,12 +600,21 @@ class DB implements PhormDatabase {
 
     logger?.info('Found ${pendingMigrations.length} pending migrations');
 
-    // Apply migrations in a transaction
-    await db.transaction((txn) async {
-      for (final pending in pendingMigrations) {
-        await _applySingleMigration(db, pending.table, pending.migration);
-      }
-    });
+    // Read once: two migrations of this run may look the same (the hash covers
+    // only version, description and priority), and both must run.
+    final applied = {
+      for (final row in await db.query(_migrationsTable))
+        (row['table_name'], row['migration_hash']),
+    };
+    for (final pending in pendingMigrations) {
+      await _applySingleMigration(
+        db,
+        pending.table,
+        pending.migration,
+        executor,
+        applied,
+      );
+    }
   }
 
   /// Applies a single migration with idempotency check
@@ -600,13 +622,13 @@ class DB implements PhormDatabase {
     Database db,
     Table table,
     TableMigration migration,
+    _MigrationExecutor executor,
+    Set<(Object?, Object?)> applied,
   ) async {
     final hash = _calculateMigrationHash(migration);
 
     // Check if already applied
-    final isApplied = await _isMigrationApplied(db, table.name, hash);
-
-    if (isApplied) {
+    if (applied.contains((table.name, hash))) {
       logger?.info('Skipping (already applied): ${migration.description}');
       return;
     }
@@ -617,7 +639,7 @@ class DB implements PhormDatabase {
 
     try {
       // Execute migration
-      await migration.migrate(PhormDatabaseExecutorWrapper(db), table);
+      await executor.run(table, migration);
 
       // Record as applied
       await db.insert(_migrationsTable, {
@@ -626,9 +648,11 @@ class DB implements PhormDatabase {
         'migration_hash': hash,
         'description': migration.description,
         'applied_at': DateTime.now().toUtc().toIso8601String(),
-      });
+      }, conflictAlgorithm: ConflictAlgorithm.ignore);
 
       logger?.info('Migration Success');
+    } on _ForeignKeysInTheWay {
+      rethrow;
     } catch (e, stackTrace) {
       logger?.error(
         'Migration Failed: ${migration.description}',
@@ -637,21 +661,6 @@ class DB implements PhormDatabase {
       );
       rethrow;
     }
-  }
-
-  /// Checks if a migration has already been applied
-  Future<bool> _isMigrationApplied(
-    Database db,
-    String tableName,
-    String hash,
-  ) async {
-    final result = await db.query(
-      _migrationsTable,
-      where: 'table_name = ? AND migration_hash = ?',
-      whereArgs: [tableName, hash],
-      limit: 1,
-    );
-    return result.isNotEmpty;
   }
 
   /// Calculates a unique hash for a migration
@@ -687,12 +696,8 @@ class DB implements PhormDatabase {
 
   /// Gets the current database version from the file
   Future<int> getCurrentFileVersion() async {
-    final String path;
-    if (databaseName == ':memory:') {
-      return 0;
-    } else {
-      path = join(await getDatabasesPath(), databaseName);
-    }
+    if (databaseName == ':memory:') return 0;
+    final path = await _resolvePath();
 
     try {
       if (!kIsWeb) {
@@ -700,7 +705,7 @@ class DB implements PhormDatabase {
         if (!await file.exists()) return 0;
       }
 
-      final db = await Database.open(path);
+      final db = await Database.open(path, password: password);
       final version = await db.getVersion();
       await db.close();
       return version;
@@ -721,23 +726,17 @@ class DB implements PhormDatabase {
       return;
     }
 
-    // Check if it's an absolute path
-    final String path;
-    if (databaseName.startsWith('/') || databaseName.contains(r':\')) {
-      path = databaseName;
-    } else {
-      path = join(await getDatabasesPath(), databaseName);
-    }
-
     if (kIsWeb) return; // No filesystem to clean up on web.
 
-    try {
-      final file = File(path);
-      if (await file.exists()) {
-        await file.delete();
+    final path = await _resolvePath();
+    // A journal left by a crash belongs to the file and must go with it.
+    for (final suffix in ['', '-journal', '-wal', '-shm']) {
+      try {
+        final file = File('$path$suffix');
+        if (await file.exists()) await file.delete();
+      } on Object catch (_) {
+        // Ignore if file doesn't exist
       }
-    } on Object catch (_) {
-      // Ignore if file doesn't exist
     }
   }
 
@@ -821,30 +820,18 @@ class DB implements PhormDatabase {
   ) async {
     final dbInstance = await database;
 
-    final isTopLevel = _activeTransactionBuffer == null;
-    if (isTopLevel) {
-      _activeTransactionBuffer = <String>{};
-    }
-
-    try {
-      final result = await dbInstance.transaction((txn) async {
-        return action(txn);
-      });
-
-      if (isTopLevel) {
-        final buffered = _activeTransactionBuffer;
+    return dbInstance.transaction(
+      action,
+      onBegin: () => _activeTransactionBuffer = <String>{},
+      onEnd: ({required committed}) {
+        final changed = _activeTransactionBuffer;
         _activeTransactionBuffer = null;
-        if (buffered != null) {
-          buffered.forEach(_changeController.add);
+        // Nothing has changed if it was rolled back.
+        if (committed && changed != null && !_changeController.isClosed) {
+          changed.forEach(_changeController.add);
         }
-      }
-      return result;
-    } catch (e) {
-      if (isTopLevel) {
-        _activeTransactionBuffer = null; // discard on rollback
-      }
-      rethrow;
-    }
+      },
+    );
   }
 }
 
@@ -919,4 +906,148 @@ class PhormDatabaseExecutorWrapper implements PhormDatabaseExecutor {
           )
         : null,
   );
+}
+
+/// Thrown by [_MigrationExecutor] to have the migrations run again with
+/// foreign keys off.
+class _ForeignKeysInTheWay implements Exception {}
+
+/// What migrations run their statements on.
+///
+/// The schema of a table is usually that of the current model, so a table
+/// created by this run — or by `autoMigrate` before — already has what its
+/// migrations are about to add. Such statements are skipped.
+class _MigrationExecutor extends PhormDatabaseExecutorWrapper {
+  _MigrationExecutor(
+    super._executor, {
+    required this.logger,
+    required this.isNew,
+    required this.foreignKeys,
+  });
+
+  final PhormLogger? logger;
+
+  /// Whether all tables were created just now, so there is no data to migrate.
+  final bool isNew;
+
+  /// Whether foreign keys are on.
+  final bool foreignKeys;
+
+  /// Tables whose schema turned out to be ahead of their migrations.
+  final _ahead = <String>{};
+
+  bool _inTheWay = false;
+
+  static RegExp _pattern(String sql) => RegExp(
+    '^\\s*${sql.replaceAll('#', sqlName).replaceAll(' ', r'\s+')}',
+    caseSensitive: false,
+  );
+
+  static final _add = _pattern('ALTER TABLE # ADD (?:COLUMN )?#');
+  static final _drop = _pattern('ALTER TABLE # DROP (?:COLUMN )?#');
+  static final _rename = _pattern(
+    'ALTER TABLE # RENAME (?:COLUMN )?# TO #',
+  );
+  static final _index = _pattern('CREATE (?:UNIQUE )?INDEX # ON #');
+  static final _dropTable = _pattern('DROP TABLE (?:IF EXISTS )?#');
+
+  Future<void> run(Table table, TableMigration migration) async {
+    try {
+      await _executor.transaction((_) => migration.migrate(this, table));
+    } catch (e) {
+      // It moves data out of a column that only older versions had.
+      final missing =
+          '$e'.contains('no such column') ||
+          '$e'.contains('has no column named');
+      if (!isNew || !_ahead.contains(table.name.toLowerCase()) || !missing) {
+        rethrow;
+      }
+      logger?.info(
+        'Skipped on a new database, which has no such data: '
+        '${migration.description} ($e)',
+      );
+    }
+    // In case the migration has caught the exception.
+    if (_inTheWay) throw _ForeignKeysInTheWay();
+  }
+
+  @override
+  Future<void> execute(String sql, [List<Object?>? arguments]) async {
+    final statements = splitStatements(sql);
+    if (statements.isEmpty) return;
+    if (statements.length > 1 && (arguments == null || arguments.isEmpty)) {
+      for (final statement in statements) {
+        await execute(statement);
+      }
+      return;
+    }
+
+    final statement = statements.first;
+    if (await _isDone(statement)) {
+      logger?.info('Already in the schema, skipped: $statement');
+      return;
+    }
+    if (_dropTable.firstMatch(statement) case final match?) {
+      await _beforeDrop(match[1]!);
+    }
+    await super.execute(sql, arguments);
+  }
+
+  Future<bool> _isDone(String statement) async {
+    final String table;
+    final bool done;
+    if (_add.firstMatch(statement) case final match?) {
+      table = match[1]!;
+      done = (await _columns(table)).contains(match[2]!.toLowerCase());
+    } else if (_drop.firstMatch(statement) case final match?) {
+      table = match[1]!;
+      final columns = await _columns(table);
+      done = columns.isNotEmpty && !columns.contains(match[2]!.toLowerCase());
+    } else if (_rename.firstMatch(statement) case final match?) {
+      table = match[1]!;
+      final columns = await _columns(table);
+      done =
+          !columns.contains(match[2]!.toLowerCase()) &&
+          columns.contains(match[3]!.toLowerCase());
+    } else if (_index.firstMatch(statement) case final match?) {
+      table = match[2]!;
+      final found = await _executor.rawQuery(
+        "SELECT sql FROM sqlite_master WHERE type = 'index' "
+        'AND lower(name) = lower(?)',
+        [match[1]],
+      );
+      final sql = found.firstOrNull?['sql'] as String?;
+      done = sql != null && _normalized(sql) == _normalized(statement);
+    } else {
+      return false;
+    }
+    if (done) _ahead.add(table.toLowerCase());
+    return done;
+  }
+
+  Future<Set<String>> _columns(String table) async => {
+    for (final row in await _executor.rawQuery(
+      'PRAGMA table_xinfo("$table")',
+    ))
+      (row['name']! as String).toLowerCase(),
+  };
+
+  static String _normalized(String sql) => sql
+      .toLowerCase()
+      .replaceFirst(RegExp(r'if\s+not\s+exists'), '')
+      .replaceAll(RegExp(r'["`\[\]\s]'), '');
+
+  /// With foreign keys on, `DROP TABLE` first deletes all rows, and with them
+  /// those that refer to them from other tables.
+  Future<void> _beforeDrop(String table) async {
+    if (!foreignKeys) return;
+    final children = await _executor.rawQuery(
+      'SELECT 1 FROM sqlite_master m, pragma_foreign_key_list(m.name) f '
+      "WHERE m.type = 'table' AND lower(f.\"table\") = lower(?) LIMIT 1",
+      [table],
+    );
+    if (children.isEmpty) return;
+    _inTheWay = true;
+    throw _ForeignKeysInTheWay();
+  }
 }

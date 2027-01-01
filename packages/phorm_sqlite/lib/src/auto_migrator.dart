@@ -45,14 +45,7 @@ class AutoMigrator {
       final line = rawLine.trim();
       if (line.isEmpty) continue;
 
-      final upper = line.toUpperCase();
-      if (upper.startsWith('FOREIGN KEY') ||
-          upper.startsWith('PRIMARY KEY') ||
-          upper.startsWith('UNIQUE') ||
-          upper.startsWith('CHECK') ||
-          upper.startsWith('CONSTRAINT')) {
-        continue;
-      }
+      if (_tableClause.hasMatch(line)) continue;
 
       final match = RegExp(r'^["`\[]?(\w+)["`\]]?\s').firstMatch(line);
       if (match == null) continue;
@@ -60,6 +53,11 @@ class AutoMigrator {
     }
     return defs;
   }
+
+  static final _tableClause = RegExp(
+    r'^(FOREIGN\s+KEY|PRIMARY\s+KEY|UNIQUE|CHECK|CONSTRAINT)\b',
+    caseSensitive: false,
+  );
 
   /// Splits the body of a CREATE TABLE on commas that are not inside
   /// parentheses or quotes (so `CHECK(x IN ('a', 'b'))` stays intact).
@@ -98,17 +96,31 @@ class AutoMigrator {
   /// SQLite restrictions: no `PRIMARY KEY`/`UNIQUE` on added columns, and
   /// `NOT NULL` requires a non-null constant `DEFAULT`.
   static String? addColumnIssue(String definition) {
-    final upper = definition.toUpperCase();
-    if (upper.contains('PRIMARY KEY')) {
+    // Only the constraints count: not the name, nor words within quotes.
+    final upper = definition
+        .trim()
+        .replaceFirst(RegExp(r'^\S+'), '')
+        .replaceAll(RegExp("'(?:[^']|'')*'"), "''")
+        .toUpperCase();
+    bool has(String pattern) => RegExp(pattern).hasMatch(upper);
+
+    if (has(r'\bPRIMARY\s+KEY\b')) {
       return 'PRIMARY KEY columns cannot be added to an existing table';
     }
-    if (upper.contains('UNIQUE')) {
+    if (has(r'\bUNIQUE\b')) {
       return 'UNIQUE columns cannot be added via ALTER TABLE';
     }
-    final hasDefault = upper.contains('DEFAULT');
-    if (upper.contains('NOT NULL') && !hasDefault) {
+    if (has(r'\bNOT\s+NULL\b') && !has(r'\bDEFAULT\b(?!\s+NULL\b)')) {
       return 'NOT NULL column without a DEFAULT cannot be added '
           'to a table that may contain rows';
+    }
+    if (has(r'\bDEFAULT\s*(\(|CURRENT_)')) {
+      return 'a column whose DEFAULT is not a constant cannot be added '
+          'to a table that may contain rows';
+    }
+    if (has(r'\bREFERENCES\b') && has(r'\bDEFAULT\b(?!\s+NULL\b)')) {
+      return 'a foreign key column with a DEFAULT cannot be added '
+          'while foreign keys are on';
     }
     return null;
   }
@@ -133,6 +145,7 @@ class AutoMigrator {
     List<String> statements,
   ) async {
     final applied = <String>[];
+    final skipped = <String>[];
 
     final createTable = statements.firstWhere(
       (s) => _isCreateTableFor(s, table.name),
@@ -142,14 +155,16 @@ class AutoMigrator {
     // 1. Missing columns
     if (createTable.isNotEmpty) {
       final targetDefs = parseColumnDefinitions(createTable);
-      final liveInfo = await db.rawQuery('PRAGMA table_info(${table.name})');
+      final liveInfo = await db.rawQuery('PRAGMA table_xinfo(${table.name})');
       final liveColumns = liveInfo.map((r) => r['name']! as String).toSet();
+      final liveNames = {for (final c in liveColumns) c.toLowerCase()};
 
       for (final entry in targetDefs.entries) {
-        if (liveColumns.contains(entry.key)) continue;
+        if (liveNames.contains(entry.key.toLowerCase())) continue;
 
         final issue = addColumnIssue(entry.value);
         if (issue != null) {
+          skipped.add(entry.key);
           logger?.info(
             'autoMigrate ⚠️ skipped new column ${table.name}.${entry.key} — '
             '$issue. Write an explicit migration for it.',
@@ -165,8 +180,9 @@ class AutoMigrator {
 
       // Columns present in the database but absent from the model are left
       // untouched — dropping data automatically is never safe.
-      final targetColumns = targetDefs.keys.toSet();
-      for (final col in liveColumns.difference(targetColumns)) {
+      final targetNames = {for (final c in targetDefs.keys) c.toLowerCase()};
+      for (final col in liveColumns) {
+        if (targetNames.contains(col.toLowerCase())) continue;
         logger?.info(
           'autoMigrate ⚠️ column ${table.name}.$col exists in the database but '
           'not in the model. Left as-is; drop it with an explicit migration '
@@ -185,6 +201,17 @@ class AutoMigrator {
         [name],
       );
       if (exists.isNotEmpty) continue;
+
+      final needs = skipped.where(
+        (c) => RegExp('\\b$c\\b', caseSensitive: false).hasMatch(statement),
+      );
+      if (needs.isNotEmpty) {
+        logger?.info(
+          'autoMigrate ⚠️ skipped $name — it needs the skipped column '
+          '${table.name}.${needs.first}.',
+        );
+        continue;
+      }
 
       logger?.info('autoMigrate: creating missing schema object $name');
       await db.execute(statement);

@@ -1,5 +1,10 @@
 # Changelog
 
+## [1.8.1]
+
+- Fix `table.migrate()…build()` losing `Table.rowBinder`, so that tables with
+  migrations were read the slow way.
+
 ## [1.8.0]
 
 - New `PhormRowBinder<T>` typedef and optional `Table.rowBinder`: a

@@ -1,5 +1,3 @@
-import 'dart:async';
-
 import 'common.dart';
 
 User _user(String id, {String name = 'Batch'}) => User(
@@ -163,8 +161,7 @@ void main() {
           <String>{},
           {'a', 'b', 'c'},
         ]);
-        // Not awaited: a watcher notices it is cancelled at the next change.
-        unawaited(sub.cancel());
+        await sub.cancel();
       },
     );
   });

@@ -152,13 +152,18 @@ class WebDatabaseIsolate implements DatabaseIsolate {
   }
 
   @override
-  Future<int> insert(String table, Map<String, Object?> values) async {
+  Future<int> insert(
+    String table,
+    Map<String, Object?> values, {
+    String? conflict,
+  }) async {
     final db = _openDb;
     final nv = normalizeMap(values);
     final cols = nv.keys.toList();
     final ph = List.filled(cols.length, '?').join(', ');
+    final or = conflict == null ? '' : ' OR $conflict';
     final stmt = db.prepare(
-      'INSERT INTO $table (${cols.join(', ')}) VALUES ($ph)',
+      'INSERT$or INTO $table (${cols.join(', ')}) VALUES ($ph)',
     );
     try {
       stmt.execute(cols.map((c) => nv[c]).toList());
@@ -268,8 +273,8 @@ class WebDatabaseIsolate implements DatabaseIsolate {
         return null;
       case QueryCommand(:final sql, :final args):
         return query(sql, args);
-      case InsertCommand(:final table, :final values):
-        return insert(table, values);
+      case InsertCommand(:final table, :final values, :final conflict):
+        return insert(table, values, conflict: conflict);
       case UpdateCommand(
         :final table,
         :final values,

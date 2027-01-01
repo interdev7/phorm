@@ -126,19 +126,35 @@ Before `phorm` 1.12.0 `upsert` and `upsertBatch` used `INSERT OR REPLACE`: the o
 
 ---
 
-### Transactions require passing the `executor`
+### Transactions wait for each other
+
+A connection has one transaction at a time. Independent transactions run one after the other, and any other query made meanwhile, a read included, waits for the open one to end. So keep slow work out of them:
 
 ```dart
-// WRONG — operations inside transaction() must use the txn object
+// WRONG — every query of the app waits for the network
 await db.transaction((txn) async {
-  await userService.insert(user); // ← This uses the global connection, NOT txn!
+  final user = await api.fetchUser();
+  await userService.insert(user, executor: txn);
 });
 
-// CORRECT — pass the txn as executor
+// CORRECT
+final user = await api.fetchUser();
+await db.transaction((txn) => userService.insert(user, executor: txn));
+```
+
+For the same reason, never wait inside a transaction for something that runs outside it and needs the database, such as a stream listener set up earlier. The two would wait for each other forever.
+
+---
+
+### Pass the `executor` inside a transaction
+
+```dart
 await db.transaction((txn) async {
   await userService.insert(user, executor: txn);
 });
 ```
+
+With SQLite a call that leaves it out is still part of the transaction it is made in. Pass it anyway: it shows what belongs to the transaction, and other drivers may need it.
 
 ---
 
@@ -204,15 +220,15 @@ The generator adds this automatically. Only a concern when creating `Table` manu
 
 ## DB & Migrations
 
-### Downgrade destroys all data
+### An older app cannot open a newer database
 
-Decreasing `DB.version` below the file version triggers `onDowngrade`, which **deletes and recreates** the entire database. This is irreversible.
+If `DB.version` is below the version of the file, opening throws a `StateError` and the file is left alone. Call `db.reset()` to delete the database, with all its data, on purpose.
 
 ---
 
-### Modifying a migration re-applies it
+### Modifying a migration does not re-apply it
 
-Migration idempotency is based on a hash of `{table, version, description, priority}`. If you change the `description` of an existing migration, the hash changes and it will be re-applied. If the migration is `ALTER TABLE ADD COLUMN` and the column already exists, this will throw a `DatabaseException`.
+Once a database has reached a version, the migrations of that version and below never run again on it. Editing one only affects users who have not upgraded yet, and leaves the others with a different database. Add a new migration with a higher version instead.
 
 ---
 

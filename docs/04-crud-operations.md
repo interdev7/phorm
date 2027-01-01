@@ -251,7 +251,9 @@ await db.transaction((txn) async {
 ```
 
 > [!TIP]
-> Always pass the `txn` object to `executor` parameter of CRUD methods inside the transaction block. If you omit it, the operation will run on a separate connection outside the transaction.
+> Pass the `txn` object to the `executor` parameter of CRUD methods inside the transaction block.
+
+Independent transactions run one after the other, and queries made outside wait until the open one ends. Keep network calls and other slow work out of a transaction.
 
 ### Nested Transactions (Savepoints)
 

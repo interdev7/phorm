@@ -37,7 +37,10 @@ class QueryCommand extends DatabaseCommand {
 class InsertCommand extends DatabaseCommand {
   final String table;
   final Map<String, Object?> values;
-  const InsertCommand(this.table, this.values);
+
+  /// What follows `INSERT OR`, e.g. `REPLACE`.
+  final String? conflict;
+  const InsertCommand(this.table, this.values, {this.conflict});
 }
 
 class UpdateCommand extends DatabaseCommand {
@@ -213,7 +216,11 @@ abstract interface class DatabaseIsolate {
   ]);
 
   /// Inserts a row and returns the new row-id
-  Future<int> insert(String table, Map<String, Object?> values);
+  Future<int> insert(
+    String table,
+    Map<String, Object?> values, {
+    String? conflict,
+  });
 
   /// Updates rows and returns the number of affected rows
   Future<int> update(

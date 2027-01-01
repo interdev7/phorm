@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.12.1]
+
+- **Fix cancelling `watchOne` and `watchAll`.** A cancelled watcher stayed
+  subscribed until the next change, and `await subscription.cancel()` hung
+  until then. It now ends at once.
+- Watchers no longer miss a change made during their first read, and read once
+  for a burst of changes instead of once for each.
+
 ## [1.12.0]
 
 - **Fix data loss in `upsert` and `upsertBatch`.** They ran

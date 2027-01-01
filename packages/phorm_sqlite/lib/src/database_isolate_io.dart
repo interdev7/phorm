@@ -155,8 +155,11 @@ class NativeDatabaseIsolate implements DatabaseIsolate {
   }
 
   @override
-  Future<int> insert(String table, Map<String, Object?> values) =>
-      _sendCommand<int>(InsertCommand(table, values));
+  Future<int> insert(
+    String table,
+    Map<String, Object?> values, {
+    String? conflict,
+  }) => _sendCommand<int>(InsertCommand(table, values, conflict: conflict));
 
   @override
   Future<int> update(
@@ -353,13 +356,14 @@ Object? _handle(
       // side rebuilds maps sharing the same key instances.
       return [rs.columnNames, rs.rows];
 
-    case InsertCommand(:final table, :final values):
+    case InsertCommand(:final table, :final values, :final conflict):
       if (db == null) throw StateError('Database not opened');
       final nv = normalizeMap(values);
       final cols = nv.keys.toList();
       final ph = List.filled(cols.length, '?').join(', ');
+      final or = conflict == null ? '' : ' OR $conflict';
       final stmt = db.prepare(
-        'INSERT INTO $table (${cols.join(', ')}) VALUES ($ph)',
+        'INSERT$or INTO $table (${cols.join(', ')}) VALUES ($ph)',
       );
       try {
         stmt.execute(cols.map((c) => nv[c]).toList());

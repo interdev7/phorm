@@ -1332,39 +1332,17 @@ class PhormCore<T extends Model> implements IPhormCore<T> {
     Attributes? attributes,
     bool withDeleted = false,
     List<String>? dependencies,
-  }) async* {
-    final tablesToWatch = {
-      table.name,
-      ..._extractIncludedTables(include),
-      ...?dependencies,
-    };
-    final watchId = _reportStreamCreated('watchOne', tablesToWatch, id);
-    try {
-      // Initial load
-      yield await readOne(
-        id,
-        include: include,
-        attributes: attributes,
-        withDeleted: withDeleted,
-      );
-      _reportStreamEmitted(watchId);
-
-      // Listen for changes
-      await for (final changedTable in dbManager.changeStream) {
-        if (tablesToWatch.contains(changedTable)) {
-          yield await readOne(
-            id,
-            include: include,
-            attributes: attributes,
-            withDeleted: withDeleted,
-          );
-          _reportStreamEmitted(watchId);
-        }
-      }
-    } finally {
-      _reportStreamDestroyed(watchId);
-    }
-  }
+  }) => _watch(
+    'watchOne',
+    {table.name, ..._extractIncludedTables(include), ...?dependencies},
+    primaryKey: id,
+    () => readOne(
+      id,
+      include: include,
+      attributes: attributes,
+      withDeleted: withDeleted,
+    ),
+  );
 
   /// Watches all records matching the filters.
   /// Re-emits when the table or any specified dependencies change.
@@ -1389,17 +1367,11 @@ class PhormCore<T extends Model> implements IPhormCore<T> {
     bool withDeleted = false,
     bool onlyDeleted = false,
     List<String>? dependencies,
-  }) async* {
-    final tablesToWatch = {
-      table.name,
-      ..._extractIncludedTables(include),
-      ...?dependencies,
-    };
-
-    final watchId = _reportStreamCreated('watchAll', tablesToWatch, null);
-    try {
-      // Initial load
-      final initial = await readAll(
+  }) => _watch(
+    'watchAll',
+    {table.name, ..._extractIncludedTables(include), ...?dependencies},
+    () async {
+      final result = await readAll(
         where: where,
         sort: sort,
         limit: limit ?? 20,
@@ -1409,29 +1381,79 @@ class PhormCore<T extends Model> implements IPhormCore<T> {
         withDeleted: withDeleted,
         onlyDeleted: onlyDeleted,
       );
-      yield initial.data;
-      _reportStreamEmitted(watchId);
+      return result.data;
+    },
+  );
 
-      // Listen for changes
-      await for (final changedTable in dbManager.changeStream) {
-        if (tablesToWatch.contains(changedTable)) {
-          final result = await readAll(
-            where: where,
-            sort: sort,
-            limit: limit ?? 20,
-            offset: offset ?? 0,
-            include: include,
-            attributes: attributes,
-            withDeleted: withDeleted,
-            onlyDeleted: onlyDeleted,
-          );
-          yield result.data;
+  /// Emits what [read] returns, now and after every change of [tables].
+  ///
+  /// Changes that arrive while it is reading or paused lead to one more read,
+  /// not to one each. Cancelling takes effect at once.
+  Stream<R> _watch<R>(
+    String kind,
+    Set<String> tables,
+    Future<R> Function() read, {
+    Object? primaryKey,
+  }) {
+    late final StreamController<R> controller;
+    StreamSubscription<String>? changes;
+    int? watchId;
+    var stale = true;
+    var reading = false;
+    var sourceDone = false;
+
+    void finish() {
+      unawaited(changes?.cancel());
+      changes = null;
+      _reportStreamDestroyed(watchId);
+      watchId = null;
+    }
+
+    Future<void> refresh() async {
+      if (reading) return;
+      reading = true;
+      try {
+        while (stale && controller.hasListener && !controller.isPaused) {
+          stale = false;
+          final value = await read();
+          if (!controller.hasListener) return;
+          controller.add(value);
           _reportStreamEmitted(watchId);
         }
+      } on Object catch (e, st) {
+        if (!controller.hasListener) return;
+        controller.addError(e, st);
+        sourceDone = true;
+      } finally {
+        reading = false;
       }
-    } finally {
-      _reportStreamDestroyed(watchId);
+      if (sourceDone && !controller.isClosed && !controller.isPaused) {
+        finish();
+        unawaited(controller.close());
+      }
     }
+
+    controller = StreamController<R>(
+      onListen: () {
+        watchId = _reportStreamCreated(kind, tables, primaryKey);
+        // Before the first read, so that no change falls between the two.
+        changes = dbManager.changeStream.listen(
+          (changed) {
+            if (!tables.contains(changed)) return;
+            stale = true;
+            unawaited(refresh());
+          },
+          onDone: () {
+            sourceDone = true;
+            unawaited(refresh());
+          },
+        );
+        unawaited(refresh());
+      },
+      onResume: () => unawaited(refresh()),
+      onCancel: finish,
+    );
+    return controller.stream;
   }
 
   /// Reports watch stream creation to [PhormInstrumentation], if attached.

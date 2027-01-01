@@ -64,6 +64,10 @@ During initialization, the `DB` class:
 2. Creates all registered tables from their `schema` strings.
 3. Applies any pending migrations.
 
+All of it is a single transaction, the version number included. If a migration
+fails or the app is killed half-way, the file stays as it was and the next open
+starts over.
+
 <p align="center">
   <img src="../assets/diagrams/diagram_3.png" width="60%" alt="Phorm Architecture" />
 </p>
@@ -95,7 +99,7 @@ final usersTable = Table<User>(
 | Method              | SQL Generated                    | Parameters                                              |
 | :------------------ | :------------------------------- | :------------------------------------------------------ |
 | `.addColumn(...)`   | `ALTER TABLE ... ADD COLUMN ...` | `name`, `type`, `version`, `defaultValue?`, `nullable?` |
-| `.createIndex(...)` | `CREATE INDEX IF NOT EXISTS ...` | `name`, `columns`, `version`, `unique?`                 |
+| `.createIndex(...)` | `CREATE INDEX ...`               | `name`, `columns`, `version`, `unique?`                 |
 | `.dropIndex(...)`   | `DROP INDEX IF EXISTS ...`       | `name`, `version`                                       |
 | `.custom(...)`      | Custom SQL                       | `description`, `version`, `migrate` callback            |
 
@@ -119,13 +123,48 @@ final usersTable = Table<User>(
 ### Version Lifecycle
 
 ```
-DB version 1 → onCreate → creates all tables, applies migrations v<=1
-DB version 2 → onUpgrade → applies migrations where v>oldVersion && v<=newVersion
-DB version 2 → same version → no migrations applied (already tracked)
+New database      → creates all tables, applies all migrations v<=version
+Older version     → creates new tables, applies migrations where v>oldVersion && v<=version
+Same version      → nothing to apply
+Newer version     → StateError, the file is left alone
 ```
 
 > [!IMPORTANT]
 > Migrations are applied in **version order**, then by `priority` within the same version. Default priority is 0. Lower priority number = applied first.
+
+### New installs
+
+Migrations also run on a new database, right after its tables are created. The
+`schema` may be the original one or, as the generator makes it, that of the
+current model: adding, renaming or dropping a column and creating an index are
+skipped when the schema already has the result.
+
+A `.custom()` migration does run on a new database, where its tables are empty.
+If it reads a column that the current schema no longer has, it is skipped there
+— provided another migration of the table shows that the schema is ahead.
+
+### Rebuilding a table
+
+SQLite cannot change a column's type or constraints, so the table is rebuilt:
+
+```dart
+.custom(
+  description: 'Make email unique',
+  version: 5,
+  migrate: (db, table) async {
+    await db.execute('CREATE TABLE users_new (id INTEGER PRIMARY KEY, email TEXT UNIQUE)');
+    await db.execute('INSERT INTO users_new SELECT id, email FROM users');
+    await db.execute('DROP TABLE users');
+    await db.execute('ALTER TABLE users_new RENAME TO users');
+  },
+)
+```
+
+Rows of other tables that refer to this one are kept. When a migration drops a
+table that others refer to, PHORM starts the upgrade over with foreign keys off,
+so **its migrations may be called twice** (the first attempt is undone), and
+`ON DELETE CASCADE` does not act in them. At the end, if the upgrade has left
+rows without their parent, it is undone and a `StateError` is thrown.
 
 ---
 
@@ -153,6 +192,7 @@ difference — **no version bump required**:
 | Removed field                       | ⚠️ Column kept as-is, warning logged            |
 | `NOT NULL` column without `DEFAULT` | ⚠️ Skipped, warning logged                      |
 | `UNIQUE` / `PRIMARY KEY` column     | ⚠️ Skipped (SQLite `ADD COLUMN` limitation)     |
+| Default that is not a constant      | ⚠️ Skipped, warning logged (`CURRENT_TIMESTAMP`) |
 | Type change / rename                | ⚠️ Not detected — write an explicit migration   |
 
 Everything marked ⚠️ requires an explicit `TableMigration` — auto-migration is
@@ -207,9 +247,9 @@ final orderService = db.service<Order>();
 ## Downgrade Behavior
 
 > [!CAUTION]
-> SQLite does not support native schema downgrades. When `DB.version` is **lower** than the version stored in the database file, PHORM **deletes and recreates the database from scratch**, losing all data.
+> When `DB.version` is **lower** than the version stored in the file — a newer app has opened it — PHORM throws a `StateError` and leaves the file alone.
 >
-> Never decrease `version` in production. Use this only for local development resets.
+> To start from scratch, for example in development, call `await db.reset()`: it deletes the database **with all its data**.
 
 ---
 
@@ -241,7 +281,7 @@ CREATE TABLE IF NOT EXISTS __phorm_migrations (
 )
 ```
 
-A migration is identified by `(table_name, migration_version, migration_hash)`. If you modify a migration's SQL or description, the hash changes and the migration will be re-applied.
+A migration is identified by `(table_name, migration_version, migration_hash)`. The hash covers its version, description and priority, not its SQL. Once a database has reached a version, migrations of that version and below never run again, even if you edit them: add a new migration with a higher version instead.
 
 > [!WARNING]
 > Do not manually modify the `__phorm_migrations` table. Corrupting it can cause migrations to be skipped or applied twice.
